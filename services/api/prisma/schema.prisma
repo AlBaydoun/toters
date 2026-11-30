@@ -1250,6 +1250,111 @@ model DataRequest {
   @@index([userId, status])
 }
 
+// ============================================================================
+// Infrastructure: outbox, idempotency, metrics
+// ============================================================================
+
+enum OutboxStatus {
+  PENDING
+  DELIVERED
+  /// Exhausted its retries. Parked for a human rather than dropped or retried
+  /// forever — one broken handler must not become an unbounded queue, and a
+  /// dropped money event is lost revenue nobody notices.
+  PARKED
+}
+
+/// Transactional outbox.
+///
+/// Written in the SAME transaction as the state change it describes, so an event
+/// cannot exist without its fact or a fact without its event. A separate worker
+/// delivers them, which is what makes side effects retryable instead of
+/// fire-and-forget.
+model DomainEvent {
+  id            String       @id @default(cuid())
+  name          String
+  aggregate     String
+  aggregateId   String
+  /// Monotonic per aggregate; lets consumers detect gaps and reordering.
+  sequence      Int
+  payload       Json
+  correlationId String?
+  actorType     String?
+  actorId       String?
+
+  status        OutboxStatus @default(PENDING)
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime?
+  lastError     String?
+  deliveredAt   DateTime?
+
+  occurredAt    DateTime     @default(now())
+  handlerRuns   EventHandlerRun[]
+
+  @@unique([aggregate, aggregateId, sequence])
+  @@index([status, nextAttemptAt])
+  @@index([name, occurredAt])
+  @@index([aggregate, aggregateId, sequence])
+}
+
+/// Which handlers have already processed which event.
+///
+/// At-least-once delivery means a handler can legitimately see the same event
+/// twice. This table is how a handler recognises a replay and does nothing the
+/// second time.
+model EventHandlerRun {
+  id        String      @id @default(cuid())
+  eventId   String
+  event     DomainEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  handler   String
+  succeeded Boolean     @default(true)
+  error     String?
+  durationMs Int?
+  createdAt DateTime    @default(now())
+
+  @@unique([eventId, handler])
+  @@index([handler, createdAt])
+}
+
+/// Idempotency for mutating HTTP requests.
+///
+/// A customer on a flaky mobile connection retries checkout. Without this they
+/// get two orders and two charges. The stored response is replayed instead.
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  /// Client-supplied key, scoped to the actor so keys cannot collide or be guessed.
+  key          String
+  scope        String
+  /// Hash of the request body. A reused key with a different body is a bug on the
+  /// client side and must be refused, not silently answered with the old result.
+  requestHash  String
+  statusCode   Int?
+  responseBody Json?
+  /// Set while the first request is still running, so a concurrent retry waits
+  /// rather than racing it.
+  lockedAt     DateTime?
+  completedAt  DateTime?
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@unique([scope, key])
+  @@index([expiresAt])
+}
+
+/// Rolled-up counters and timings. Deliberately coarse: this is for operational
+/// dashboards and the prediction models' feature store, not per-request tracing.
+model MetricSample {
+  id        String   @id @default(cuid())
+  name      String
+  /// Dimension bag, e.g. {"zoneId":"...","merchantId":"..."}.
+  labels    Json
+  value     Float
+  /// Bucket start, truncated to the minute.
+  bucketAt  DateTime
+  createdAt DateTime @default(now())
+
+  @@index([name, bucketAt])
+}
+
 model AuditLog {
   id         String   @id @default(cuid())
   actorType  String

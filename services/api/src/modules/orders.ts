@@ -6,13 +6,14 @@ import { assertOrderActor } from "../plugins/auth.js";
 import {
   applyBps,
   assertTransition,
+  haversineKm,
   cancellationPolicyFor,
   isActive,
   type ActorType,
   type OrderStatus,
 } from "@liefero/shared";
-import { awardOrderRewards } from "./loyalty.js";
-import { awardCashback } from "./cashback.js";
+import { emit } from "../lib/outbox.js";
+import { correlationId } from "../lib/observability.js";
 import { fetchRoute, straightLine } from "../lib/routing.js";
 import { mediaStorage } from "../lib/media.js";
 
@@ -256,7 +257,10 @@ export default async function orderRoutes(app: FastifyInstance) {
     // a delivery that physically happened.
     if (to === "DELIVERED") {
       const settlement = await settleDelivery(order.id, request.userId ?? null);
-      return { status: updated.status, settlement };
+      // Loyalty and cashback are now awarded asynchronously by the outbox, so
+      // they are deliberately absent from this response rather than reported as
+      // a value that might not be final.
+      return { status: updated.status, settlement, rewardsPending: true };
     }
 
     return { status: updated.status };
@@ -348,26 +352,26 @@ export default async function orderRoutes(app: FastifyInstance) {
 /**
  * Everything that must happen when goods reach the customer's door.
  *
- * Each step is isolated: the capture is the only one that can legitimately fail
- * in a way the courier needs to know about, and a failure in rewards or drop
- * accounting must not make a delivered order look undelivered.
+ * Payment capture stays inline because it is the one step the courier needs an
+ * answer about before walking away. Everything else — loyalty, cashback,
+ * prediction training — is emitted as an event inside the same transaction and
+ * delivered by the outbox worker.
+ *
+ * That is the important change: these used to be try/catch blocks that swallowed
+ * their own failures, so a delivered customer could silently never be credited
+ * and the only record of it was a discarded error.
  */
 async function settleDelivery(orderId: string, actorId: string | null) {
   const order = await prisma.order.findUniqueOrThrow({
     where: { id: orderId },
-    include: { payments: true },
+    include: { payments: true, merchant: { select: { latitude: true, longitude: true } }, address: true },
   });
 
   const result: {
     captured: boolean;
     capturedAmount: number;
     requiresNewAuthorisation: boolean;
-    pointsAwarded: number | null;
-    cashbackEarned: number | null;
-  } = {
-    captured: false, capturedAmount: 0, requiresNewAuthorisation: false,
-    pointsAwarded: null, cashbackEarned: null,
-  };
+  } = { captured: false, capturedAmount: 0, requiresNewAuthorisation: false };
 
   const payment = order.payments.find((p) => p.status === "AUTHORISED");
   if (payment) {
@@ -378,11 +382,7 @@ async function settleDelivery(orderId: string, actorId: string | null) {
     } else {
       await prisma.payment.update({
         where: { id: payment.id },
-        data: {
-          status: "CAPTURED",
-          capturedAmount: order.grandTotal,
-          capturedAt: new Date(),
-        },
+        data: { status: "CAPTURED", capturedAmount: order.grandTotal, capturedAt: new Date() },
       });
       result.captured = true;
       result.capturedAmount = order.grandTotal;
@@ -405,31 +405,60 @@ async function settleDelivery(orderId: string, actorId: string | null) {
     });
   }
 
-  try {
-    const rewards = await awardOrderRewards(orderId);
-    result.pointsAwarded = rewards?.pointsAwarded ?? null;
-  } catch {
-    // Loyalty is not worth failing a delivery over; ops can backfill.
-  }
+  const deliveredAt = order.deliveredAt ?? new Date();
+  const distanceKm =
+    order.merchant
+      ? haversineKm(
+          { latitude: order.merchant.latitude, longitude: order.merchant.longitude },
+          { latitude: order.address.latitude, longitude: order.address.longitude },
+        )
+      : null;
 
-  // Cashback is earned on delivery, not on placement — paying it out for an
-  // order that never arrived is a refund with extra steps. Isolated for the
-  // same reason as loyalty: a credit failure must not un-deliver an order.
-  try {
-    const cashback = await awardCashback(orderId);
-    result.cashbackEarned = cashback?.amount ?? null;
-  } catch {
-    // Backfillable; the award is idempotent on orderId.
-  }
-
-  if (result.captured) {
-    await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx) => {
+    if (result.captured) {
       await tx.order.update({ where: { id: orderId }, data: { status: "SETTLED" } });
       await tx.orderEvent.create({
         data: { orderId, status: "SETTLED", actorType: "SYSTEM", actorId },
       });
-    });
-  }
+    }
+
+    // One event, written atomically with the state change, carrying the actuals
+    // the prediction models train on.
+    await emit(
+      tx,
+      "order.delivered",
+      {
+        userId: order.userId,
+        merchantId: order.merchantId,
+        courierId: order.courierId,
+        placedAt: (order.placedAt ?? order.createdAt).toISOString(),
+        acceptedAt: order.acceptedAt?.toISOString() ?? null,
+        readyAt: order.readyAt?.toISOString() ?? null,
+        pickedUpAt: order.pickedUpAt?.toISOString() ?? null,
+        deliveredAt: deliveredAt.toISOString(),
+        promisedEtaMinutes: order.etaMinutes,
+        actualMinutes: Math.round(
+          (deliveredAt.getTime() - (order.placedAt ?? order.createdAt).getTime()) / 60_000,
+        ),
+        actualPrepSeconds:
+          order.acceptedAt && order.readyAt
+            ? Math.round((order.readyAt.getTime() - order.acceptedAt.getTime()) / 1000)
+            : null,
+        actualTravelSeconds:
+          order.pickedUpAt
+            ? Math.round((deliveredAt.getTime() - order.pickedUpAt.getTime()) / 1000)
+            : null,
+        distanceKm: distanceKm != null ? Math.round(distanceKm * 100) / 100 : null,
+      },
+      {
+        aggregate: "order",
+        aggregateId: orderId,
+        correlationId: correlationId(),
+        actorType: "COURIER",
+        actorId,
+      },
+    );
+  });
 
   return result;
 }

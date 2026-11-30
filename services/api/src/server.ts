@@ -2,7 +2,14 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
 import rateLimit from "@fastify/rate-limit";
+import { randomUUID } from "node:crypto";
 import { env } from "./lib/env.js";
+import { deliverBatch } from "./lib/outbox.js";
+import { registerHandlers } from "./modules/handlers.js";
+import {
+  withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
+  flushMetrics, observe, increment,
+} from "./lib/observability.js";
 import { AppError } from "./lib/errors.js";
 import authPlugin from "./plugins/auth.js";
 import authRoutes from "./modules/auth.js";
@@ -22,9 +29,13 @@ import chatRoutes from "./modules/chat.js";
 import reviewRoutes from "./modules/reviews.js";
 import cashbackRoutes from "./modules/cashback.js";
 import walletRoutes from "./modules/wallet.js";
+import opsRoutes from "./modules/ops.js";
 import substitutionRoutes from "./modules/substitutions.js";
 
 declare module "fastify" {
+  interface FastifyRequest {
+    correlationId?: string;
+  }
   interface FastifyInstance {
     requireAuth: (request: import("fastify").FastifyRequest) => Promise<void>;
     requireActor: (
@@ -34,6 +45,45 @@ declare module "fastify" {
   }
 }
 
+/**
+ * Outbox worker.
+ *
+ * Runs in-process rather than as a separate deployment. That is a deliberate
+ * early-stage trade: one fewer thing to operate, and the batch is small enough
+ * not to interfere with request latency. It becomes a separate process the
+ * moment there is more than one API instance, because N instances polling the
+ * same table is wasted contention — the claim is already race-safe, so that
+ * move is a config change, not a rewrite.
+ */
+function startOutboxWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 2000) {
+  let running = false;
+
+  const timer = setInterval(() => {
+    // Never overlap ticks: a slow handler would otherwise have several workers
+    // competing for the same events.
+    if (running) return;
+    running = true;
+
+    void deliverBatch(25)
+      .then((report) => {
+        if (report.delivered > 0) observe("outbox.delivered", report.delivered);
+        if (report.failed > 0) observe("outbox.failed", report.failed);
+        if (report.parked > 0) {
+          // Parked events always need a human; make it loud.
+          app.log.error({ parked: report.parked }, "outbox events parked after exhausting retries");
+          observe("outbox.parked", report.parked);
+        }
+      })
+      .catch((error) => app.log.error({ err: error }, "outbox worker tick failed"))
+      .finally(() => {
+        running = false;
+      });
+  }, intervalMs);
+
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export async function buildServer() {
   const app = Fastify({
     logger: {
@@ -41,6 +91,30 @@ export async function buildServer() {
       // Never log identifiers or tokens — the access log is itself personal data.
       redact: ["req.headers.authorization", "req.body.code", "req.body.destination"],
     },
+  });
+
+  // Trace context per request. Everything emitted underneath — events, metrics,
+  // spans — inherits the correlation id, which is what lets one complaint be
+  // followed across checkout, payment, dispatch and the outbox.
+  app.addHook("onRequest", (request, _reply, done) => {
+    const inbound = request.headers["x-correlation-id"];
+    const correlation = typeof inbound === "string" && inbound.length <= 200 ? inbound : randomUUID();
+    withContext({ correlationId: correlation }, () => {
+      request.correlationId = correlation;
+      done();
+    });
+  });
+
+  app.addHook("onResponse", (request, reply, done) => {
+    observe("http.duration_ms", reply.elapsedTime, {
+      method: request.method,
+      route: request.routeOptions?.url ?? "unknown",
+      status: String(reply.statusCode),
+    });
+    if (reply.statusCode >= 500) {
+      increment("http.server_error", { route: request.routeOptions?.url ?? "unknown" });
+    }
+    done();
   });
 
   await app.register(cors, { origin: true, credentials: true });
@@ -72,6 +146,20 @@ export async function buildServer() {
 
   app.get("/health", async () => ({ status: "ok", region: env.DATA_REGION }));
 
+  installDefaultSpanSink();
+  registerHandlers();
+  startMetricsFlush();
+
+  const stopWorker = startOutboxWorker(app);
+
+  // Drain before exit so a deploy does not leave events and metrics stranded.
+  app.addHook("onClose", async () => {
+    stopWorker();
+    stopMetricsFlush();
+    await deliverBatch(200).catch(() => undefined);
+    await flushMetrics().catch(() => undefined);
+  });
+
   await app.register(authRoutes, { prefix: "/v1" });
   await app.register(addressRoutes, { prefix: "/v1" });
   await app.register(catalogRoutes, { prefix: "/v1" });
@@ -88,6 +176,7 @@ export async function buildServer() {
   await app.register(reviewRoutes, { prefix: "/v1" });
   await app.register(cashbackRoutes, { prefix: "/v1" });
   await app.register(walletRoutes, { prefix: "/v1" });
+  await app.register(opsRoutes, { prefix: "/v1" });
   await app.register(substitutionRoutes, { prefix: "/v1" });
   await app.register(gdprRoutes, { prefix: "/v1" });
 

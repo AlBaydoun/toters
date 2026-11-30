@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, type PspRail } from "../lib/psp.js";
+import { idempotent } from "../lib/idempotency.js";
 import {
   quoteTopUp, validateTopUp, walletBalance, refundableBalance, planSpend,
   assessZagThreshold, validateLateTip,
@@ -86,7 +87,7 @@ export default async function walletRoutes(app: FastifyInstance) {
    * payment, and the fact that it buys balance rather than food changes nothing
    * about PSD2.
    */
-  app.post("/wallet/topup", guard, async (request, reply) => {
+  app.post("/wallet/topup", guard, idempotent("wallet.topup", async (request, reply) => {
     const { amount, methodId } = z
       .object({
         amount: z.number().int().min(MIN_TOPUP).max(MAX_TOPUP),
@@ -158,7 +159,7 @@ export default async function walletRoutes(app: FastifyInstance) {
       requiresAction: auth.requiresAction,
       actionToken: auth.actionToken,
     };
-  });
+  }));
 
   /** Called after the customer completes the SCA challenge. */
   app.post("/wallet/topup/:id/confirm", guard, async (request) => {
@@ -256,7 +257,7 @@ export default async function walletRoutes(app: FastifyInstance) {
    * out of cashback we granted would mean paying the courier from our own
    * marketing budget while the customer takes the credit for it.
    */
-  app.post("/orders/:id/tip", guard, async (request, reply) => {
+  app.post("/orders/:id/tip", guard, idempotent("order.tip", async (request, reply) => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
     const { amount, methodId } = z
       .object({
@@ -340,7 +341,7 @@ export default async function walletRoutes(app: FastifyInstance) {
       actionToken: auth.actionToken,
       note: "Das Trinkgeld geht zu 100 % an deinen Kurier.",
     };
-  });
+  }));
 
   /**
    * Limited-network volume against the ZAG threshold. Admin-only, and worth

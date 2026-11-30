@@ -7,6 +7,8 @@
  * assessment from the critical path.
  */
 
+import { breaker } from "./resilience.js";
+
 export interface LatLng {
   latitude: number;
   longitude: number;
@@ -83,7 +85,27 @@ export function straightLine(from: LatLng, to: LatLng): Route {
   };
 }
 
+/**
+ * Routing goes through a breaker with a fallback rather than a bare timeout.
+ *
+ * A slow router would otherwise hold a request thread for every tracking poll
+ * on the platform. Once it trips, the straight-line fallback serves instantly
+ * and tracking keeps working — degraded, not broken.
+ */
+const routingBreaker = breaker("osrm", {
+  failureThreshold: 3,
+  resetAfterMs: 20_000,
+  timeoutMs: 3_000,
+});
+
 export async function fetchRoute(from: LatLng, to: LatLng): Promise<Route> {
+  return routingBreaker.run(
+    () => fetchRouteDirect(from, to),
+    () => straightLine(from, to),
+  );
+}
+
+async function fetchRouteDirect(from: LatLng, to: LatLng): Promise<Route> {
   const coords = `${from.longitude},${from.latitude};${to.longitude},${to.latitude}`;
   const url = `${ROUTING_URL}/route/v1/cycling/${coords}?overview=full&geometries=polyline`;
 

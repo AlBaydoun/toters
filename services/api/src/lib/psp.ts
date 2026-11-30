@@ -8,6 +8,7 @@
  * `StripePsp` is the production implementation; `FakePsp` backs the tests.
  */
 import type { Money } from "@liefero/shared";
+import { breaker } from "./resilience.js";
 
 export type PspRail =
   | "CARD"
@@ -123,9 +124,24 @@ export class FakePsp implements Psp {
  * the payments module, not here.
  */
 export class StripePsp implements Psp {
+  /**
+   * No fallback is passed to this breaker, unlike routing. A silent fallback on
+   * a payment would mean pretending a charge succeeded — the only safe
+   * degradation here is a fast, explicit failure the caller can surface.
+   */
+  private readonly breaker = breaker("stripe", {
+    failureThreshold: 5,
+    resetAfterMs: 15_000,
+    timeoutMs: 10_000,
+  });
+
   constructor(private secretKey: string) {}
 
   private async call<T>(path: string, body: Record<string, string>, idempotencyKey?: string): Promise<T> {
+    return this.breaker.run(() => this.callDirect<T>(path, body, idempotencyKey));
+  }
+
+  private async callDirect<T>(path: string, body: Record<string, string>, idempotencyKey?: string): Promise<T> {
     const response = await fetch(`https://api.stripe.com/v1/${path}`, {
       method: "POST",
       headers: {

@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { orderReference } from "../lib/prisma.js";
 import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { zoneForPoint } from "../lib/geo.js";
+import { idempotent } from "../lib/idempotency.js";
 import { spendWallet } from "./wallet.js";
 import {
   buildQuote,
@@ -34,7 +35,12 @@ export default async function checkoutRoutes(app: FastifyInstance) {
     return quote;
   });
 
-  app.post("/checkout", { preHandler: app.requireAuth }, async (request, reply) => {
+  /**
+   * Idempotent: a retry from a flaky connection must not create a second order
+   * and a second charge. The client sends an Idempotency-Key header and gets the
+   * first response replayed.
+   */
+  app.post("/checkout", { preHandler: app.requireAuth }, idempotent("checkout", async (request, reply) => {
     const body = quoteBody.parse(request.body);
     const userId = request.userId!;
 
@@ -157,7 +163,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       /** The client now confirms payment with the PSP; SCA may be required. */
       nextAction: "CONFIRM_PAYMENT",
     };
-  });
+  }));
 }
 
 async function priceCart(userId: string, body: z.infer<typeof quoteBody>) {
