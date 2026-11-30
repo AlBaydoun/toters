@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, type PspRail } from "../lib/psp.js";
 import { idempotent } from "../lib/idempotency.js";
+import { gate } from "./risk.js";
 import {
   quoteTopUp, validateTopUp, walletBalance, refundableBalance, planSpend,
   assessZagThreshold, validateLateTip,
@@ -114,6 +115,29 @@ export default async function walletRoutes(app: FastifyInstance) {
     // not an account.
     if (method.type === "CREDIT" || method.type === "CASH_ON_DELIVERY") {
       throw badRequest("UNSUPPORTED_METHOD", "Top up with a card, SEPA, PayPal or Klarna.");
+    }
+
+    /**
+     * Top-up is gated harder than checkout. The asymmetry is deliberate: an
+     * order delivers goods that cost us money to produce, whereas a top-up
+     * creates spendable balance instantly. A stolen instrument funding a wallet
+     * and spending it before the chargeback lands is the expensive failure, so
+     * here a REVIEW holds the credit rather than letting it through.
+     */
+    const risk = await gate("TOPUP", userId, {
+      amountCents: amount,
+      methodId: method.id,
+      subjectType: "topup",
+    });
+
+    if (!risk.allowed) {
+      throw badRequest(
+        "RISK_HELD",
+        risk.assessment.decision === "BLOCK"
+          ? "Diese Aufladung können wir nicht ausführen. Unser Support hilft dir weiter."
+          : "Wir prüfen diese Aufladung kurz. Du hörst innerhalb von 24 Stunden von uns.",
+        { assessmentId: risk.assessmentId, canRequestReview: true },
+      );
     }
 
     const quote = quoteTopUp(amount);

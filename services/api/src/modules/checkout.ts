@@ -5,6 +5,7 @@ import { orderReference } from "../lib/prisma.js";
 import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { zoneForPoint } from "../lib/geo.js";
 import { idempotent } from "../lib/idempotency.js";
+import { gate } from "./risk.js";
 import { spendWallet } from "./wallet.js";
 import {
   buildQuote,
@@ -88,6 +89,39 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       throw badRequest("SLOT_REQUIRED", "Pick a delivery slot.");
     }
 
+    // Risk gate. A BLOCK stops the order; a REVIEW is allowed through, because
+    // holding a hungry customer's dinner behind a manual queue costs more trust
+    // than the fraud it prevents. The review case is still opened, and the
+    // decision is surfaced so support can see it.
+    // "First-order promo" means a promotion that is itself restricted to first
+    // orders — not "any promo while no order is in flight". The latter is true of
+    // every checkout, since the guard above already rejects a second active
+    // order, and it would have scored every loyal customer using a discount code
+    // as a farming suspect.
+    const firstOrderPromo = body.promoCode
+      ? (await prisma.promotion.findUnique({
+          where: { code: body.promoCode },
+          select: { firstOrderOnly: true },
+        }))?.firstOrderOnly === true
+      : false;
+
+    const risk = await gate("CHECKOUT", userId, {
+      amountCents: quote.grandTotal,
+      fullyCreditFunded: quote.creditApplied >= quote.grandTotal && quote.grandTotal > 0,
+      promoCode: body.promoCode ?? null,
+      firstOrderPromo,
+      subjectType: "cart",
+      subjectId: cart.id,
+    });
+
+    if (risk.assessment.decision === "BLOCK") {
+      throw badRequest(
+        "RISK_BLOCKED",
+        "Wir können diese Bestellung gerade nicht annehmen. Unser Support hilft dir weiter.",
+        { assessmentId: risk.assessmentId, canRequestReview: true },
+      );
+    }
+
     const order = await prisma.$transaction(async (tx) => {
       const created = await tx.order.create({
         data: {
@@ -162,6 +196,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
         : "withdrawal.perishable",
       /** The client now confirms payment with the PSP; SCA may be required. */
       nextAction: "CONFIRM_PAYMENT",
+      riskReview: risk.assessment.decision === "REVIEW" ? risk.assessmentId : null,
     };
   }));
 }

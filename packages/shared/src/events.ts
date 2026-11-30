@@ -17,6 +17,7 @@
  * Events are facts about the past, so they are named in the past tense and are
  * immutable once written.
  */
+import type { RiskSurface, RiskDecision } from "./risk.js";
 
 export type EventName =
   // Orders
@@ -125,9 +126,10 @@ export interface WalletToppedUpPayload {
 
 export interface RiskFlaggedPayload {
   userId: string | null;
-  surface: "CHECKOUT" | "TOPUP" | "REFUND" | "SIGNUP" | "REFERRAL";
+  /** Imported rather than restated: a duplicated union silently drifts. */
+  surface: RiskSurface;
   score: number;
-  decision: "ALLOW" | "REVIEW" | "BLOCK";
+  decision: RiskDecision;
   reasons: string[];
 }
 

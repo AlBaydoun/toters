@@ -114,6 +114,10 @@ model User {
   cashbackAwards    CashbackAward[]
   topUps            TopUp[]
   lateTips          LateTip[]
+  deviceLinks       DeviceAccount[]
+  riskAssessments   RiskAssessment[]
+  referralsMade     Referral[] @relation("ReferralsMade")
+  referralReceived  Referral?  @relation("ReferralReceived")
   refreshTokens     RefreshToken[]
 
   createdAt         DateTime  @default(now())
@@ -885,6 +889,10 @@ model PaymentMethod {
   type         PaymentMethodType
   /// PSP token. No PAN or IBAN is ever stored in this system.
   providerRef  String?
+  /// PSP-supplied instrument fingerprint. Stable across accounts for the same
+  /// card, which is what lets us count accounts sharing an instrument without
+  /// ever holding the number itself.
+  fingerprint  String?
   brand        String?
   last4        String?
   expiryMonth  Int?
@@ -898,6 +906,7 @@ model PaymentMethod {
   createdAt    DateTime          @default(now())
 
   @@index([userId])
+  @@index([fingerprint])
 }
 
 enum PaymentStatus {
@@ -1248,6 +1257,131 @@ model DataRequest {
   createdAt   DateTime          @default(now())
 
   @@index([userId, status])
+}
+
+// ============================================================================
+// Risk & trust
+// ============================================================================
+
+/// A device identity seen by the apps.
+///
+/// Deliberately distinct from `Device`, which is a per-user push target. This is
+/// one row per physical device, shared across every account that has used it —
+/// that sharing IS the signal, so the two cannot be the same table.
+///
+/// The fingerprint is a hash computed on the client from stable, non-identifying
+/// characteristics. It is personal data under GDPR, so it is retained on a clock
+/// and never combined with advertising identifiers.
+model KnownDevice {
+  id            String   @id @default(cuid())
+  fingerprint   String   @unique
+  platform      String?
+  appVersion    String?
+  firstSeenAt   DateTime @default(now())
+  lastSeenAt    DateTime @default(now())
+  /// Set when a device is implicated in confirmed abuse. Never set automatically.
+  blockedAt     DateTime?
+  blockedReason String?
+  accounts      DeviceAccount[]
+
+  @@index([lastSeenAt])
+}
+
+/// Which accounts have used which device. The join is the link graph the risk
+/// engine counts over — several accounts on one device is the cheapest
+/// multi-accounting signal there is.
+model DeviceAccount {
+  id         String   @id @default(cuid())
+  deviceId   String
+  device     KnownDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  orderCount  Int      @default(0)
+
+  @@unique([deviceId, userId])
+  @@index([userId])
+}
+
+enum RiskOutcome {
+  ALLOW
+  REVIEW
+  BLOCK
+}
+
+/// A stored risk decision.
+///
+/// Kept because GDPR Art. 22 gives the subject a right to an explanation of an
+/// automated decision with significant effect. "The system flagged you" is not
+/// an explanation, so the signals that produced the score are stored alongside it.
+model RiskAssessment {
+  id          String      @id @default(cuid())
+  userId      String?
+  user        User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  surface     String
+  score       Int
+  outcome     RiskOutcome
+  /// The structured signals, each with its code, weight and detail.
+  signals     Json
+  /// What the request was about, for the reviewer's context.
+  subjectType String?
+  subjectId   String?
+  reviewCase  ReviewCase?
+  createdAt   DateTime    @default(now())
+
+  @@index([userId, createdAt])
+  @@index([outcome, createdAt])
+}
+
+enum ReviewStatus {
+  OPEN
+  APPROVED
+  REJECTED
+  /// Closed without a decision, e.g. the customer abandoned the transaction.
+  ABANDONED
+}
+
+/// Manual review queue.
+///
+/// This is what makes an automated block lawful: a human decides, and the
+/// subject can ask for that. A queue nobody works is the same as no queue, so
+/// the SLA is tracked.
+model ReviewCase {
+  id            String       @id @default(cuid())
+  assessmentId  String       @unique
+  assessment    RiskAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  status        ReviewStatus @default(OPEN)
+  /// Set when the subject explicitly asks for human review under Art. 22.
+  subjectRequestedAt DateTime?
+  assignedTo    String?
+  decidedBy     String?
+  decidedAt     DateTime?
+  decisionNote  String?
+  createdAt     DateTime     @default(now())
+
+  @@index([status, createdAt])
+}
+
+/// Referrals, held rather than paid where identity is shared between the two
+/// accounts. Referral programmes are farmed by default.
+model Referral {
+  id          String   @id @default(cuid())
+  referrerId  String
+  referrer    User     @relation("ReferralsMade", fields: [referrerId], references: [id], onDelete: Cascade)
+  refereeId   String   @unique
+  referee     User     @relation("ReferralReceived", fields: [refereeId], references: [id], onDelete: Cascade)
+  code        String
+  status      String   @default("PENDING")
+  rejectReason String?
+  /// Credit granted to each side, gross cents.
+  referrerReward Int   @default(0)
+  refereeReward  Int   @default(0)
+  paidAt      DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([referrerId, createdAt])
+  @@index([status])
 }
 
 // ============================================================================

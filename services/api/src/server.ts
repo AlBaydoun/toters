@@ -30,6 +30,7 @@ import reviewRoutes from "./modules/reviews.js";
 import cashbackRoutes from "./modules/cashback.js";
 import walletRoutes from "./modules/wallet.js";
 import opsRoutes from "./modules/ops.js";
+import riskRoutes from "./modules/risk.js";
 import substitutionRoutes from "./modules/substitutions.js";
 
 declare module "fastify" {
@@ -176,6 +177,7 @@ export async function buildServer() {
   await app.register(reviewRoutes, { prefix: "/v1" });
   await app.register(cashbackRoutes, { prefix: "/v1" });
   await app.register(walletRoutes, { prefix: "/v1" });
+  await app.register(riskRoutes, { prefix: "/v1" });
   await app.register(opsRoutes, { prefix: "/v1" });
   await app.register(substitutionRoutes, { prefix: "/v1" });
   await app.register(gdprRoutes, { prefix: "/v1" });

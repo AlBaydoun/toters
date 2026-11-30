@@ -7,6 +7,7 @@ export * from "./ratings.js";
 export * from "./cashback.js";
 export * from "./wallet.js";
 export * from "./events.js";
+export * from "./risk.js";
 export * from "./wage.js";
 export * from "./age.js";
 export * from "./dispatch.js";
