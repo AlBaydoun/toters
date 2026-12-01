@@ -50,7 +50,63 @@ export default async function checkoutRoutes(app: FastifyInstance) {
    */
   app.post("/checkout", { preHandler: app.requireAuth }, idempotent("checkout", async (request, reply) => {
     const body = quoteBody.parse(request.body);
-    const userId = request.userId!;
+    const { order, lines, etaMinutes, riskDecision, riskAssessmentId } = await placeOrder(request.userId!, body, { kind: "CART" });
+
+    reply.code(201);
+    return {
+      orderId: order.id,
+      reference: order.reference,
+      status: order.status,
+      grandTotal: order.grandTotal,
+      etaMinutes,
+      // Non-perishable retail keeps the 14-day right; food does not. Either way
+      // the notice is mandatory (§312g BGB).
+      withdrawalNotice: lines.some((l) => l.vatCategory === "GOODS_STANDARD")
+        ? "withdrawal.standard"
+        : "withdrawal.perishable",
+      /** The client now confirms payment with the PSP; SCA may be required. */
+      nextAction: "CONFIRM_PAYMENT",
+      riskReview: riskDecision === "REVIEW" ? riskAssessmentId : null,
+    };
+  }));
+}
+
+export type CheckoutInput = z.infer<typeof quoteBody>;
+
+/**
+ * Where a basket comes from. The customer's live cart, or a fixed list of
+ * items — a recurring order's template, a group order's combined basket. The
+ * fixed kind never reads or clears the customer's cart: a Tuesday grocery run
+ * must not wipe what they were in the middle of choosing.
+ */
+export type Basket =
+  | { kind: "CART" }
+  | {
+      kind: "ITEMS";
+      merchantId: string;
+      items: { productId: string; quantity: number; optionIds: string[]; note?: string | null }[];
+      source: "RECURRING" | "GROUP";
+      sourceId: string;
+    };
+
+/**
+ * Place an order: every gate, the price recomputed server-side, credit spent
+ * in the same transaction. Shared by checkout, recurring orders and group
+ * orders so there is exactly one implementation of the rules.
+ */
+export async function placeOrder(
+  userId: string,
+  body: CheckoutInput,
+  basket: Basket,
+  options: {
+    /**
+     * What this customer is actually paying, when it is not the whole order.
+     * A group host pays only their share; scoring them on everyone's food
+     * would block hosts for being generous with invitations.
+     */
+    riskAmountCents?: number;
+  } = {},
+) {
 
     // One active order at a time. Concurrent orders make dispatch, support and
     // the cancellation policy ambiguous for very little upside.
@@ -64,7 +120,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       throw conflict("ACTIVE_ORDER_EXISTS", "You already have an order in progress.");
     }
 
-    const { quote, cart, address, lines, user, merchant, subscriptionSavings } = await priceCart(userId, body);
+    const { quote, cart, address, lines, user, merchant, subscriptionSavings } = await priceCart(userId, body, basket);
 
     // --- LMIV hard gate. Cheaper to lose the order than to take a Bußgeld.
     const incomplete = cart.items.filter(
@@ -113,12 +169,12 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       : false;
 
     const risk = await gate("CHECKOUT", userId, {
-      amountCents: quote.grandTotal,
+      amountCents: options.riskAmountCents ?? quote.grandTotal,
       fullyCreditFunded: quote.creditApplied >= quote.grandTotal && quote.grandTotal > 0,
       promoCode: body.promoCode ?? null,
       firstOrderPromo,
-      subjectType: "cart",
-      subjectId: cart.id,
+      subjectType: basket.kind === "CART" ? "cart" : basket.source.toLowerCase(),
+      subjectId: basket.kind === "CART" ? cart.id! : basket.sourceId,
     });
 
     if (risk.assessment.decision === "BLOCK") {
@@ -199,8 +255,10 @@ export default async function checkoutRoutes(app: FastifyInstance) {
         await spendWallet(tx, userId, quote.creditApplied, created.id);
       }
 
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-      await tx.cart.update({ where: { id: cart.id }, data: { merchantId: null, promoCode: null } });
+      if (basket.kind === "CART" && cart.id) {
+        await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+        await tx.cart.update({ where: { id: cart.id }, data: { merchantId: null, promoCode: null } });
+      }
 
       await emit(
         tx,
@@ -227,39 +285,20 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       throw error;
     });
 
-    reply.code(201);
     return {
-      orderId: order.id,
-      reference: order.reference,
-      status: order.status,
-      grandTotal: order.grandTotal,
+      order,
+      quote,
+      lines,
       etaMinutes: etaPrediction.promised,
-      // Non-perishable retail keeps the 14-day right; food does not. Either way
-      // the notice is mandatory (§312g BGB).
-      withdrawalNotice: lines.some((l) => l.vatCategory === "GOODS_STANDARD")
-        ? "withdrawal.standard"
-        : "withdrawal.perishable",
-      /** The client now confirms payment with the PSP; SCA may be required. */
-      nextAction: "CONFIRM_PAYMENT",
-      riskReview: risk.assessment.decision === "REVIEW" ? risk.assessmentId : null,
+      riskDecision: risk.assessment.decision as string,
+      riskAssessmentId: risk.assessmentId,
     };
-  }));
 }
 
-async function priceCart(userId: string, body: z.infer<typeof quoteBody>) {
+export async function priceCart(userId: string, body: CheckoutInput, basket: Basket = { kind: "CART" }) {
   const [user, cart, address] = await Promise.all([
     prisma.user.findUniqueOrThrow({ where: { id: userId } }),
-    prisma.cart.findFirst({
-      where: { userId },
-      include: {
-        items: {
-          include: {
-            product: true,
-            options: { include: { option: true } },
-          },
-        },
-      },
-    }),
+    loadBasket(userId, basket),
     prisma.address.findFirst({ where: { id: body.addressId, userId } }),
   ]);
 
@@ -389,7 +428,52 @@ async function priceCart(userId: string, body: z.infer<typeof quoteBody>) {
     };
   }
 
-  return { quote, cart, address, merchant, lines, user, subscriptionSavings, deliveryTreatment };
+  return { quote, cart, address, merchant, lines, user, subscriptionSavings, deliveryTreatment, dropped: cart.dropped };
+}
+
+/**
+ * The basket in the cart's shape, so pricing has one input type.
+ *
+ * Fixed item lists are re-read from the catalogue at the moment of ordering:
+ * a recurring template stores what to buy, never what it cost. Items that are
+ * gone or unavailable are dropped and reported; the caller decides whether a
+ * smaller basket is still worth ordering.
+ */
+async function loadBasket(userId: string, basket: Basket) {
+  if (basket.kind === "CART") {
+    const cart = await prisma.cart.findFirst({
+      where: { userId },
+      include: { items: { include: { product: true, options: { include: { option: true } } } } },
+    });
+    return cart ? { ...cart, dropped: [] as string[] } : null;
+  }
+
+  const productIds = [...new Set(basket.items.map((i) => i.productId))];
+  const optionIds = [...new Set(basket.items.flatMap((i) => i.optionIds))];
+  const [products, options] = await Promise.all([
+    prisma.product.findMany({ where: { id: { in: productIds }, merchantId: basket.merchantId } }),
+    prisma.option.findMany({ where: { id: { in: optionIds } } }),
+  ]);
+
+  const dropped: string[] = [];
+  const items = basket.items.flatMap((item) => {
+    const product = products.find((p) => p.id === item.productId);
+    const chosen = item.optionIds.map((id) => options.find((o) => o.id === id));
+    if (!product || !product.isAvailable || chosen.some((o) => o == null)) {
+      dropped.push(item.productId);
+      return [];
+    }
+    return [{
+      id: `${basket.sourceId}:${item.productId}`,
+      productId: product.id,
+      product,
+      quantity: item.quantity,
+      note: item.note ?? null,
+      options: chosen.map((option) => ({ optionId: option!.id, option: option! })),
+    }];
+  });
+
+  return { id: null as string | null, merchantId: basket.merchantId as string | null, items, dropped };
 }
 
 function optionsDelta(item: { options: { option: { priceDelta: number } }[] }): number {

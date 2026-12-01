@@ -7,6 +7,9 @@ import { env } from "./lib/env.js";
 import { deliverBatch } from "./lib/outbox.js";
 import { registerHandlers } from "./modules/handlers.js";
 import subscriptionRoutes, { runSubscriptionBilling } from "./modules/subscriptions.js";
+import referralRoutes, { runReferralPayouts } from "./modules/referrals.js";
+import recurringRoutes, { runRecurringOrders } from "./modules/recurring.js";
+import groupOrderRoutes, { expireGroupOrders } from "./modules/group-orders.js";
 import {
   withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
   flushMetrics, observe, increment,
@@ -133,17 +136,39 @@ function startForecastWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalM
 }
 
 /**
- * Subscription billing: trials converting, renewals, dunning retries and
- * lapses. Hourly is plenty — the dunning schedule is in days — and the run is
+ * Subscription billing (trials converting, renewals, dunning retries, lapses)
+ * and referrer payouts. Hourly is plenty — the dunning schedule is in days — and the run is
  * safe to overlap with itself, because every charge claims its attempt first.
  */
-function startSubscriptionWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 3_600_000) {
+/**
+ * Recurring orders. Every five minutes: a run is placed at most a few minutes
+ * after the time the customer chose, and reminders go out a day ahead.
+ */
+function startRecurringWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 300_000) {
+  const run = async () => {
+    const report = await runRecurringOrders().catch((error) => {
+      app.log.error({ err: error }, "recurring run failed");
+      return null;
+    });
+    if (report && (report.failed > 0 || report.errors > 0)) app.log.warn({ report }, "recurring orders");
+    // Abandoned group baskets ride the same tick, so guests' holds are not
+    // left on their cards for days.
+    await expireGroupOrders().catch((error) => app.log.error({ err: error }, "group expiry failed"));
+  };
+  const timer = setInterval(() => void run(), intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+function startRewardsWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 3_600_000) {
   const run = async () => {
     const report = await runSubscriptionBilling().catch((error) => {
       app.log.error({ err: error }, "subscription billing run failed");
       return null;
     });
     if (report && (report.failed > 0 || report.errors > 0)) app.log.warn({ report }, "subscription billing");
+    // Referrer payouts ride the same hourly tick: the hold is measured in days.
+    await runReferralPayouts().catch((error) => app.log.error({ err: error }, "referral payouts failed"));
   };
   const timer = setInterval(() => void run(), intervalMs);
   timer.unref?.();
@@ -221,7 +246,7 @@ export async function buildServer() {
   const stopWorker = env.NODE_ENV === "test" ? () => undefined : startOutboxWorker(app);
   const backgroundWorkers = env.NODE_ENV === "test"
     ? []
-    : [startDispatchWorker(app), startForecastWorker(app), startSubscriptionWorker(app)];
+    : [startDispatchWorker(app), startForecastWorker(app), startRewardsWorker(app), startRecurringWorker(app)];
 
   // Drain before exit so a deploy does not leave events and metrics stranded.
   app.addHook("onClose", async () => {
@@ -254,6 +279,9 @@ export async function buildServer() {
   await app.register(substitutionRoutes, { prefix: "/v1" });
   await app.register(gdprRoutes, { prefix: "/v1" });
   await app.register(subscriptionRoutes, { prefix: "/v1" });
+  await app.register(referralRoutes, { prefix: "/v1" });
+  await app.register(recurringRoutes, { prefix: "/v1" });
+  await app.register(groupOrderRoutes, { prefix: "/v1" });
 
   return app;
 }

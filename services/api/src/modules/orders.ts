@@ -16,10 +16,7 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { fetchRoute, straightLine } from "../lib/routing.js";
 import { mediaStorage } from "../lib/media.js";
-import { releaseOrderFunds, cancellationChargeFor } from "../lib/settlement.js";
-import { createPsp } from "../lib/psp.js";
-
-const psp = createPsp();
+import { releaseOrderFunds, cancellationChargeFor, captureAcross } from "../lib/settlement.js";
 
 export default async function orderRoutes(app: FastifyInstance) {
   app.get("/orders", { preHandler: app.requireAuth }, async (request) => {
@@ -425,27 +422,16 @@ async function settleDelivery(orderId: string, actorId: string | null) {
     requiresNewAuthorisation: boolean;
   } = { captured: false, capturedAmount: 0, requiresNewAuthorisation: false };
 
-  const payment = order.payments.find((p) => p.status === "AUTHORISED");
-  if (payment) {
-    // Substitutions may have moved the total since authorisation. Capturing
-    // less is fine; capturing more needs a fresh mandate under PSD2.
-    if (order.grandTotal > payment.authorisedAmount) {
-      result.requiresNewAuthorisation = true;
-    } else {
-      // The PSP first. This used to mark the payment CAPTURED in the database
-      // and never tell the PSP, so the hold simply expired and the order was
-      // never paid for. The idempotency key makes a retried settlement replay
-      // the capture instead of attempting a second one.
-      if (payment.providerRef) {
-        await psp.capture(payment.providerRef, order.grandTotal, payment.authorisedAmount, `delivery-capture-${payment.id}`);
-      }
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: { status: "CAPTURED", capturedAmount: order.grandTotal, capturedAt: new Date() },
-      });
-      result.captured = true;
-      result.capturedAmount = order.grandTotal;
-    }
+  // Across every hold — one for a normal order, one per participant for a
+  // group order. Substitutions may have moved the total since authorisation:
+  // capturing less is fine; capturing more needs a fresh mandate under PSD2.
+  // The PSP is told first. This used to mark payments CAPTURED in the database
+  // without telling the PSP, so the hold expired and the order went unpaid.
+  if (order.payments.some((p) => p.status === "AUTHORISED")) {
+    const capture = await captureAcross(order.payments, order.grandTotal, "delivery");
+    result.requiresNewAuthorisation = capture.requiresNewAuthorisation;
+    result.captured = !capture.requiresNewAuthorisation;
+    result.capturedAmount = capture.captured;
   }
 
   if (order.courierId) {

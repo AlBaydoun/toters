@@ -1,0 +1,90 @@
+import { prisma } from "../lib/prisma.js";
+import type { buildServer } from "../server.js";
+
+/**
+ * Self-contained fixtures for integration tests: a live zone, a store with a
+ * sellable product, and customers who can check out. Everything is created
+ * under a unique suffix so runs never depend on seed data or on each other.
+ */
+
+type App = Awaited<ReturnType<typeof buildServer>>;
+
+export async function createStore(suffix: string, price = 1200) {
+  const city = await prisma.city.create({
+    data: { country: "DE", name: "Leipzig", slug: `leipzig-${suffix}`, isLive: true },
+  });
+  const zone = await prisma.deliveryZone.create({
+    data: {
+      cityId: city.id,
+      name: `Zentrum ${suffix}`,
+      boundaryWkt: "POLYGON((12.3400 51.3200, 12.4300 51.3200, 12.4300 51.3700, 12.3400 51.3700, 12.3400 51.3200))",
+    },
+  });
+  const merchant = await prisma.merchant.create({
+    data: {
+      slug: `kueche-${suffix}`, name: `Testküche ${suffix}`, type: "RESTAURANT", status: "ACTIVE",
+      cityId: city.id, zoneId: zone.id, street: "Karl-Liebknecht-Straße", houseNumber: "42",
+      postalCode: "04275", addressCity: "Leipzig", latitude: 51.3305, longitude: 12.3747,
+      legalName: "Test GmbH", legalAddress: "Leipzig", registrationNo: "HRB 1", vatId: "DE000000000",
+      contactEmail: `kontakt-${suffix}@example.invalid`, contactPhone: "+49341000000",
+    },
+  });
+  const product = await prisma.product.create({
+    data: { merchantId: merchant.id, name: "Linsensuppe", price, vatCategory: "FOOD_REDUCED", allergenDataComplete: true },
+  });
+  return { merchantId: merchant.id, productId: product.id, price };
+}
+
+let seq = 0;
+
+/**
+ * A customer with their own address (distinct, so no shared-address risk
+ * signal) and a card. Established by default — verified, with an account and a
+ * card that are weeks old — because a minutes-old unverified account with a
+ * brand-new card is exactly what the risk engine is meant to stop. `fresh`
+ * gives that new account, for flows that are only for new customers.
+ */
+export async function createCustomer(
+  app: App,
+  suffix: string,
+  card = `pm_${suffix}`,
+  options: { fresh?: boolean } = {},
+) {
+  const n = ++seq;
+  const established = new Date(Date.now() - 60 * 86_400_000);
+  const user = await prisma.user.create({
+    data: options.fresh
+      ? { email: `c${n}-${suffix}@example.invalid` }
+      : { email: `c${n}-${suffix}@example.invalid`, emailVerifiedAt: established, createdAt: established },
+  });
+  const address = await prisma.address.create({
+    data: {
+      userId: user.id, street: "Teststraße", houseNumber: String(n), postalCode: "04109",
+      city: "Leipzig", latitude: 51.34, longitude: 12.375, isDefault: true,
+    },
+  });
+  await prisma.paymentMethod.create({
+    data: {
+      userId: user.id, type: "CARD", providerRef: card, isDefault: true,
+      ...(options.fresh ? {} : { createdAt: established }),
+    },
+  });
+  const token = app.jwt.sign({ sub: user.id, actor: "CUSTOMER" });
+
+  const call = async (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, payload?: unknown) => {
+    const response = await app.inject({
+      method, url, payload: payload as never, headers: { authorization: `Bearer ${token}` },
+    });
+    const text = response.body;
+    return { status: response.statusCode, body: (text ? JSON.parse(text) : {}) as Record<string, any> };
+  };
+
+  return { userId: user.id, addressId: address.id, token, call };
+}
+
+export async function balances(userId: string) {
+  return prisma.user.findUniqueOrThrow({
+    where: { id: userId },
+    select: { creditBalance: true, purchasedBalance: true, grantedBalance: true },
+  });
+}

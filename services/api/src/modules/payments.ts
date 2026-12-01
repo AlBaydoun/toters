@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
-import { badRequest, conflict, notFound } from "../lib/errors.js";
+import { AppError, badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, OverCaptureError, type PspRail } from "../lib/psp.js";
 import { applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
 import { clawbackCashback } from "./cashback.js";
@@ -29,104 +29,7 @@ export default async function paymentRoutes(app: FastifyInstance) {
     const { orderId, methodId } = z
       .object({ orderId: z.string(), methodId: z.string().optional() })
       .parse(request.body);
-
-    const order = await prisma.order.findFirst({
-      where: { id: orderId, userId: request.userId! },
-      include: { payments: true },
-    });
-    if (!order) throw notFound("Order");
-    if (order.status !== "PENDING_PAYMENT") {
-      throw conflict("ORDER_NOT_PAYABLE", `Order is ${order.status}, not awaiting payment.`);
-    }
-
-    // Idempotency: a retried authorise must not create a second hold on the
-    // customer's card.
-    const existing = order.payments.find(
-      (p) => p.status === "AUTHORISED" || p.status === "REQUIRES_ACTION",
-    );
-    if (existing) {
-      return {
-        paymentId: existing.id,
-        status: existing.status,
-        requiresAction: existing.status === "REQUIRES_ACTION",
-        actionToken: (existing.providerPayload as { actionToken?: string } | null)?.actionToken ?? null,
-      };
-    }
-
-    const method = methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId: request.userId! } })
-      : await prisma.paymentMethod.findFirst({
-          where: { userId: request.userId!, isDefault: true },
-        });
-
-    // Cash still matters in Germany — it is a real acquisition lever, not a
-    // legacy rail. There is nothing to authorise, so the order proceeds directly.
-    if (method?.type === "CASH_ON_DELIVERY") {
-      const payment = await prisma.payment.create({
-        data: {
-          orderId: order.id,
-          methodId: method.id,
-          status: "AUTHORISED",
-          authorisedAmount: order.grandTotal,
-          authorisedAt: new Date(),
-        },
-      });
-      await advanceToMerchant(order.id, order.status as OrderStatus);
-      return { paymentId: payment.id, status: payment.status, requiresAction: false, actionToken: null };
-    }
-
-    // A fully credit-funded order has nothing left to charge.
-    if (order.grandTotal === 0) {
-      const payment = await prisma.payment.create({
-        data: {
-          orderId: order.id,
-          status: "CAPTURED",
-          authorisedAmount: 0,
-          capturedAmount: 0,
-          authorisedAt: new Date(),
-          capturedAt: new Date(),
-        },
-      });
-      await advanceToMerchant(order.id, order.status as OrderStatus);
-      return { paymentId: payment.id, status: payment.status, requiresAction: false, actionToken: null };
-    }
-
-    if (!method) throw badRequest("NO_PAYMENT_METHOD", "Add a payment method to continue.");
-
-    const result = await psp.authorise({
-      orderId: order.id,
-      amount: order.grandTotal,
-      rail: method.type as PspRail,
-      methodRef: method.providerRef,
-      customerRef: request.userId!,
-      // Keyed on the order so a network retry reuses the same hold.
-      idempotencyKey: `auth_${order.id}`,
-    });
-
-    const payment = await prisma.payment.create({
-      data: {
-        orderId: order.id,
-        methodId: method.id,
-        status: result.requiresAction ? "REQUIRES_ACTION" : "AUTHORISED",
-        authorisedAmount: result.authorisedAmount,
-        providerRef: result.providerRef,
-        providerPayload: { actionToken: result.actionToken },
-        authorisedAt: result.requiresAction ? null : new Date(),
-      },
-    });
-
-    // Only a completed authorisation releases the order to the merchant —
-    // otherwise a kitchen starts cooking against a challenge that may fail.
-    if (!result.requiresAction) {
-      await advanceToMerchant(order.id, order.status as OrderStatus);
-    }
-
-    return {
-      paymentId: payment.id,
-      status: payment.status,
-      requiresAction: result.requiresAction,
-      actionToken: result.actionToken,
-    };
+    return authoriseOrder(request.userId!, orderId, methodId ?? null);
   });
 
   /** The client calls this once the customer has completed the SCA challenge. */
@@ -418,6 +321,123 @@ export default async function paymentRoutes(app: FastifyInstance) {
  * A funded order becomes the merchant's problem. Kept in one place so every
  * payment path releases the order identically.
  */
+/**
+ * Authorise the card hold for an order and release it to the merchant.
+ *
+ * Off-session is a run nobody is watching — a recurring order at 06:00. It
+ * cannot complete an SCA challenge, so a hold that needs one is released and
+ * reported as failed rather than left waiting for a customer who is asleep.
+ */
+export async function authoriseOrder(
+  userId: string,
+  orderId: string,
+  methodId: string | null,
+  options: { offSession?: boolean } = {},
+) {
+  const order = await prisma.order.findFirst({
+    where: { id: orderId, userId: userId },
+    include: { payments: true },
+  });
+  if (!order) throw notFound("Order");
+  if (order.status !== "PENDING_PAYMENT") {
+    throw conflict("ORDER_NOT_PAYABLE", `Order is ${order.status}, not awaiting payment.`);
+  }
+
+  // Idempotency: a retried authorise must not create a second hold on the
+  // customer's card.
+  const existing = order.payments.find(
+    (p) => p.status === "AUTHORISED" || p.status === "REQUIRES_ACTION",
+  );
+  if (existing) {
+    return {
+      paymentId: existing.id,
+      status: existing.status,
+      requiresAction: existing.status === "REQUIRES_ACTION",
+      actionToken: (existing.providerPayload as { actionToken?: string } | null)?.actionToken ?? null,
+    };
+  }
+
+  const method = methodId
+    ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId: userId } })
+    : await prisma.paymentMethod.findFirst({
+        where: { userId: userId, isDefault: true },
+      });
+
+  // Cash still matters in Germany — it is a real acquisition lever, not a
+  // legacy rail. There is nothing to authorise, so the order proceeds directly.
+  if (method?.type === "CASH_ON_DELIVERY") {
+    const payment = await prisma.payment.create({
+      data: {
+        orderId: order.id,
+        methodId: method.id,
+        status: "AUTHORISED",
+        authorisedAmount: order.grandTotal,
+        authorisedAt: new Date(),
+      },
+    });
+    await advanceToMerchant(order.id, order.status as OrderStatus);
+    return { paymentId: payment.id, status: payment.status, requiresAction: false, actionToken: null };
+  }
+
+  // A fully credit-funded order has nothing left to charge.
+  if (order.grandTotal === 0) {
+    const payment = await prisma.payment.create({
+      data: {
+        orderId: order.id,
+        status: "CAPTURED",
+        authorisedAmount: 0,
+        capturedAmount: 0,
+        authorisedAt: new Date(),
+        capturedAt: new Date(),
+      },
+    });
+    await advanceToMerchant(order.id, order.status as OrderStatus);
+    return { paymentId: payment.id, status: payment.status, requiresAction: false, actionToken: null };
+  }
+
+  if (!method) throw badRequest("NO_PAYMENT_METHOD", "Add a payment method to continue.");
+
+  const result = await psp.authorise({
+    orderId: order.id,
+    amount: order.grandTotal,
+    rail: method.type as PspRail,
+    methodRef: method.providerRef,
+    customerRef: userId,
+    // Keyed on the order so a network retry reuses the same hold.
+    idempotencyKey: `auth_${order.id}`,
+  });
+
+  if (options.offSession && result.requiresAction) {
+    await psp.void(result.providerRef, `offsession-void-${order.id}`);
+    throw new AppError(402, "AUTHENTICATION_REQUIRED", "The bank asked for confirmation that only the customer can give.");
+  }
+
+  const payment = await prisma.payment.create({
+    data: {
+      orderId: order.id,
+      methodId: method.id,
+      status: result.requiresAction ? "REQUIRES_ACTION" : "AUTHORISED",
+      authorisedAmount: result.authorisedAmount,
+      providerRef: result.providerRef,
+      providerPayload: { actionToken: result.actionToken },
+      authorisedAt: result.requiresAction ? null : new Date(),
+    },
+  });
+
+  // Only a completed authorisation releases the order to the merchant —
+  // otherwise a kitchen starts cooking against a challenge that may fail.
+  if (!result.requiresAction) {
+    await advanceToMerchant(order.id, order.status as OrderStatus);
+  }
+
+  return {
+    paymentId: payment.id,
+    status: payment.status,
+    requiresAction: result.requiresAction,
+    actionToken: result.actionToken,
+  };
+}
+
 async function advanceToMerchant(orderId: string, from: OrderStatus) {
   if (from !== "PENDING_PAYMENT") return;
   await prisma.$transaction(async (tx) => {

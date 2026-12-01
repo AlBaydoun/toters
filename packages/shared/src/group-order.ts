@@ -86,10 +86,51 @@ export function splitGroupOrder(input: GroupInput): GroupSplit {
     serviceFeeDiscountBps: input.serviceFeeDiscountBps,
   });
 
+  const shares = apportionShares({
+    participants: input.participants,
+    deliveryFee: whole.deliveryFee + whole.smallBasketSurcharge,
+    serviceFee: whole.serviceFee,
+    discountTotal: whole.discountTotal,
+    deliveryTreatment: input.deliveryTreatment,
+  });
+  const orderTotal = shares.reduce(
+    (s, sh) => s + sh.itemsSubtotal + sh.depositTotal + sh.deliveryShare + sh.serviceShare - sh.discountShare,
+    0,
+  );
+
+  return {
+    shares,
+    itemsSubtotal: whole.itemsSubtotal,
+    deliveryFee: whole.deliveryFee + whole.smallBasketSurcharge,
+    serviceFee: whole.serviceFee,
+    discountTotal: whole.discountTotal,
+    orderTotal,
+    requiredAge: whole.requiredAge,
+  };
+}
+
+export interface ShareInput {
+  participants: Participant[];
+  /** Whole-order figures, already priced — delivery includes any small-basket surcharge. */
+  deliveryFee: Money;
+  serviceFee: Money;
+  discountTotal: Money;
+  deliveryTreatment: DeliveryTreatment;
+}
+
+/**
+ * Share already-priced whole-order fees among participants.
+ *
+ * Separate from splitGroupOrder so the API can price the basket through its own
+ * checkout (zone, distance, the host's subscription) and then split exactly
+ * that quote. Splitting a second, independently computed quote is how shares
+ * end up summing to a cent more or less than the order.
+ */
+export function apportionShares(input: ShareInput): Share[] {
   const subtotals = input.participants.map((p) => p.lines.reduce((s, l) => s + lineGross(l), 0));
-  const deliveryParts = apportion(whole.deliveryFee + whole.smallBasketSurcharge, subtotals);
-  const serviceParts = apportion(whole.serviceFee, subtotals);
-  const discountParts = apportion(whole.discountTotal, subtotals);
+  const deliveryParts = apportion(input.deliveryFee, subtotals);
+  const serviceParts = apportion(input.serviceFee, subtotals);
+  const discountParts = apportion(input.discountTotal, subtotals);
 
   const shares: Share[] = input.participants.map((p, i) => {
     const itemsSubtotal = subtotals[i]!;
@@ -131,20 +172,7 @@ export function splitGroupOrder(input: GroupInput): GroupSplit {
     };
   });
 
-  const orderTotal = shares.reduce(
-    (s, sh) => s + sh.itemsSubtotal + sh.depositTotal + sh.deliveryShare + sh.serviceShare - sh.discountShare,
-    0,
-  );
-
-  return {
-    shares,
-    itemsSubtotal: whole.itemsSubtotal,
-    deliveryFee: whole.deliveryFee + whole.smallBasketSurcharge,
-    serviceFee: whole.serviceFee,
-    discountTotal: whole.discountTotal,
-    orderTotal,
-    requiredAge: whole.requiredAge,
-  };
+  return shares;
 }
 
 export type UnpaidPolicy = "DROP_ITEMS" | "HOST_COVERS";

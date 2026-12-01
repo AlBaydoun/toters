@@ -83,7 +83,10 @@ export function decideReferrerPayout(input: ReferrerPayoutInput): PayoutDecision
   return { pay: true };
 }
 
-/** The referee's reward is a discount on their first qualifying order. */
+/**
+ * The referee's reward: credit granted when their first qualifying order is
+ * delivered — not at signup, so an account that never orders earns nothing.
+ */
 export function refereeRewardFor(isFirstOrder: boolean, basketTotal: Money): Money {
   return isFirstOrder && basketTotal >= QUALIFYING_ORDER_MIN ? REFEREE_REWARD : 0;
 }

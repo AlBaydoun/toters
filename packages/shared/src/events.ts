@@ -68,7 +68,8 @@ export type EventName =
   | "referral.applied"
   | "referral.paid"
   | "group_order.placed"
-  | "recurring.run";
+  | "recurring.run"
+  | "recurring.reminder";
 
 /** Every event carries these. */
 export interface EventEnvelope<T = unknown> {

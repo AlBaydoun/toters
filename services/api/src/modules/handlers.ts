@@ -5,6 +5,7 @@ import { awardOrderRewards } from "./loyalty.js";
 import { awardCashback } from "./cashback.js";
 import { trainEta, recordPrep, predictPrep } from "../lib/intelligence.js";
 import { releaseOrderFunds } from "../lib/settlement.js";
+import { qualifyReferral } from "./referrals.js";
 import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
 
 /**
@@ -47,6 +48,12 @@ export function registerHandlers(): void {
     const charge = Number((payload as { charge?: unknown }).charge ?? 0);
     const unwind = await releaseOrderFunds(ctx.aggregateId, Number.isFinite(charge) ? charge : 0);
     if (unwind.uncollected > 0) observe("settlement.uncollected_cents", unwind.uncollected);
+  });
+
+  /** Referee reward on a first qualifying delivery. Idempotent via a claimed row. */
+  on("referral.qualify", ["order.delivered"], async (_payload, ctx) => {
+    const result = await qualifyReferral(ctx.aggregateId);
+    if (result?.refereeRewarded) increment("referral.referee_rewarded");
   });
 
   /** Cashback. Idempotent via the unique constraint on CashbackAward.orderId. */

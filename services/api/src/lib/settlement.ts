@@ -1,7 +1,8 @@
 import { prisma } from "./prisma.js";
 import { createPsp } from "./psp.js";
 import { restoreSpentCredit } from "./ledger.js";
-import { applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
+import { apportion, applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
+import type { Payment } from "@prisma/client";
 
 const psp = createPsp();
 
@@ -70,6 +71,58 @@ export interface Unwind {
   cardHoldReleased: boolean;
 }
 
+/**
+ * Take `amount` across an order's open card holds and release the rest.
+ *
+ * Usually one hold. A group order has one per participant, each their own
+ * payment to the platform, so the amount is shared in proportion to what each
+ * authorised: nobody's card is charged for someone else's food. A hold still
+ * awaiting SCA was never authorised and is only ever released.
+ *
+ * Never captures more than a hold allows. If the amount exceeds what is held in
+ * total, nothing is taken and the caller is told — that needs a new
+ * authorisation, and under PSD2 a fresh SCA.
+ */
+export async function captureAcross(
+  payments: Payment[],
+  amount: number,
+  keyPrefix: string,
+): Promise<{ captured: number; released: boolean; requiresNewAuthorisation: boolean }> {
+  const authorised = payments.filter((p) => p.status === "AUTHORISED");
+  const pending = payments.filter((p) => p.status === "REQUIRES_ACTION");
+  const held = authorised.reduce((sum, p) => sum + p.authorisedAmount, 0);
+  if (amount > held) return { captured: 0, released: false, requiresNewAuthorisation: true };
+
+  const parts = amount > 0 ? apportion(amount, authorised.map((p) => p.authorisedAmount)) : authorised.map(() => 0);
+  let captured = 0;
+  let released = pending.length > 0;
+
+  for (const [i, payment] of authorised.entries()) {
+    const take = Math.min(parts[i] ?? 0, payment.authorisedAmount);
+    if (take > 0) {
+      if (payment.providerRef) {
+        // A partial capture releases the remainder of the hold.
+        await psp.capture(payment.providerRef, take, payment.authorisedAmount, `${keyPrefix}-capture-${payment.id}`);
+      }
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: { status: "CAPTURED", capturedAmount: take, capturedAt: new Date() },
+      });
+      captured += take;
+      if (take < payment.authorisedAmount) released = true;
+    } else {
+      if (payment.providerRef) await psp.void(payment.providerRef, `${keyPrefix}-void-${payment.id}`);
+      await prisma.payment.update({ where: { id: payment.id }, data: { status: "VOIDED" } });
+      released = true;
+    }
+  }
+  for (const payment of pending) {
+    if (payment.providerRef) await psp.void(payment.providerRef, `${keyPrefix}-void-${payment.id}`);
+    await prisma.payment.update({ where: { id: payment.id }, data: { status: "VOIDED" } });
+  }
+  return { captured, released, requiresNewAuthorisation: false };
+}
+
 export async function releaseOrderFunds(orderId: string, charge: number): Promise<Unwind> {
   const order = await prisma.order.findUniqueOrThrow({
     where: { id: orderId },
@@ -77,36 +130,19 @@ export async function releaseOrderFunds(orderId: string, charge: number): Promis
   });
 
   const owed = Math.max(0, charge);
-  const open = order.payments.find((p) => p.status === "AUTHORISED" || p.status === "REQUIRES_ACTION");
   // On a retry the card leg may already be done; what it took still counts.
   const alreadyCaptured = order.payments
     .filter((p) => p.status === "CAPTURED")
     .reduce((sum, p) => sum + p.capturedAmount, 0);
 
-  let capturedFromCard = alreadyCaptured;
-  let cardHoldReleased = false;
-
-  if (open?.providerRef) {
-    if (open.status === "AUTHORISED" && owed > alreadyCaptured) {
-      // A partial capture releases the remainder of the hold. A hold still
-      // awaiting SCA was never authorised, so nothing can be taken from it.
-      const take = Math.min(owed - alreadyCaptured, open.authorisedAmount);
-      await psp.capture(open.providerRef, take, open.authorisedAmount, `unwind-capture-${open.id}`);
-      capturedFromCard += take;
-      cardHoldReleased = take < open.authorisedAmount;
-      await prisma.payment.update({
-        where: { id: open.id },
-        data: { status: "CAPTURED", capturedAmount: take, capturedAt: new Date() },
-      });
-    } else {
-      await psp.void(open.providerRef, `unwind-void-${open.id}`);
-      cardHoldReleased = true;
-      await prisma.payment.update({ where: { id: open.id }, data: { status: "VOIDED" } });
-    }
-  } else if (open) {
-    // Cash, or a payment row that never reached the PSP.
-    await prisma.payment.update({ where: { id: open.id }, data: { status: "VOIDED" } });
-  }
+  // Card first: whatever is owed and still held. Capped at what is held, so
+  // the remainder falls to credit rather than failing the unwind.
+  const held = order.payments
+    .filter((p) => p.status === "AUTHORISED")
+    .reduce((sum, p) => sum + p.authorisedAmount, 0);
+  const fromCardNow = Math.min(Math.max(0, owed - alreadyCaptured), held);
+  const card = await captureAcross(order.payments, fromCardNow, "unwind");
+  const capturedFromCard = alreadyCaptured + card.captured;
 
   const fromCredit = Math.max(0, owed - capturedFromCard);
   const retainedFromCredit = Math.min(fromCredit, order.creditApplied);
@@ -119,5 +155,5 @@ export async function releaseOrderFunds(orderId: string, charge: number): Promis
     return restoreSpentCredit(tx, order.userId, orderId, order.creditApplied - retainedFromCredit);
   });
 
-  return { capturedFromCard, retainedFromCredit, creditRestored, uncollected, cardHoldReleased };
+  return { capturedFromCard, retainedFromCredit, creditRestored, uncollected, cardHoldReleased: card.released };
 }
