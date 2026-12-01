@@ -128,6 +128,10 @@ model User {
   referralsMade     Referral[] @relation("ReferralsMade")
   referralReceived  Referral?  @relation("ReferralReceived")
   refreshTokens     RefreshToken[]
+  supportCases      SupportCase[]
+  /// GDPR Art. 21 objection to recommendations drawn from their own orders.
+  /// Off means only the non-personal "popular near you" list (DSA Art. 27).
+  personalisedRecommendations Boolean @default(true)
 
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
@@ -170,16 +174,28 @@ model Address {
   @@index([postalCode])
 }
 
+/// A session's refresh token, for any kind of account. It records whose
+/// session it is so a refresh reissues the same identity: this used to have a
+/// required foreign key to User, so merchant and courier sign-in failed
+/// outright, and refresh reissued every session as a customer's.
 model RefreshToken {
   id         String   @id @default(cuid())
-  userId     String
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The token's subject: a user, merchant staff member, courier or admin.
+  subjectId  String
+  /// CUSTOMER | MERCHANT | COURIER | ADMIN
+  actor      String
+  merchantId String?
+  courierId  String?
+  /// Set for customers only, so deleting the account deletes its sessions.
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
   tokenHash  String   @unique
   expiresAt  DateTime
   revokedAt  DateTime?
   createdAt  DateTime @default(now())
 
   @@index([userId])
+  @@index([subjectId])
 }
 
 model OtpChallenge {
@@ -623,6 +639,10 @@ model Order {
   cashbackAward  CashbackAward?
   lateTips       LateTip[]
   fulfilments    OrderFulfilment[]
+  supportCases   SupportCase[]
+  /// Delivery instructions for this order (dropoff.ts), in display order.
+  dropoffOptions String[]      @default([])
+  dropoffNote    String?
 
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
@@ -800,6 +820,9 @@ enum CourierStatus {
 
 model Courier {
   id             String         @id @default(cuid())
+  /// Set by the courier through a one-time setup link after their application
+  /// is approved. Null until then, and login is refused.
+  passwordHash   String?
   firstName      String
   lastName       String
   email          String         @unique
@@ -946,6 +969,10 @@ model PaymentMethod {
   isDefault    Boolean           @default(false)
   payments     Payment[]
   topUps       TopUp[]
+  /// Removed by the customer. Kept rather than deleted: past payments point at
+  /// it, and the fingerprint keeps shared-card fraud checks honest. A removed
+  /// method is never offered or charged again, and its PSP token is cleared.
+  removedAt    DateTime?
   createdAt    DateTime          @default(now())
 
   @@index([userId])
@@ -1800,4 +1827,149 @@ model AuditLog {
 
   @@index([entityType, entityId])
   @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Support, email, onboarding
+// ---------------------------------------------------------------------------
+
+enum SupportCaseStatus {
+  OPEN
+  RESOLVED
+  REJECTED
+}
+
+/// "Something was wrong with my order." The customer chooses the remedy: money
+/// back to how they paid, or credit — never credit only (§437 ff. BGB).
+model SupportCase {
+  id             String            @id @default(cuid())
+  orderId        String
+  order          Order             @relation(fields: [orderId], references: [id])
+  userId         String
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// support.ISSUE_KINDS
+  kind           String
+  /// REFUND_TO_PAYMENT | CREDIT
+  remedy         String
+  /// [{ orderItemId, quantity }]
+  items          Json
+  description    String?
+  photoMediaIds  String[]          @default([])
+  claimedAmount  Int
+  status         SupportCaseStatus @default(OPEN)
+  /// AUTO_APPROVE, or why it went to a person.
+  decision       String
+  refundedAmount Int               @default(0)
+  /// The promise made when the case was opened.
+  respondBy      DateTime
+  resolvedAt     DateTime?
+  resolvedBy     String?
+  resolutionNote String?
+  createdAt      DateTime          @default(now())
+
+  @@index([status, respondBy])
+  @@index([userId, createdAt])
+  @@index([orderId])
+}
+
+/// Every email sent, for proof of delivery on a durable medium (§312k BGB
+/// cancellation confirmations, receipts) and to make sending idempotent. The
+/// body is not stored: it is regenerated from the order or contract on request.
+model OutboundEmail {
+  id          String    @id @default(cuid())
+  userId      String?
+  kind        String
+  /// One email per (kind, subject): a replayed event cannot send twice.
+  dedupeKey   String    @unique
+  to          String
+  subject     String
+  /// SENT | FAILED | SKIPPED
+  status      String
+  providerRef String?
+  error       String?
+  sentAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+enum ApplicationStatus {
+  SUBMITTED
+  APPROVED
+  REJECTED
+}
+
+/// A shop asking to join. Collects the trader information DSA Art. 30 requires
+/// a marketplace to hold before a trader may sell. Identity documents and the
+/// payout account are verified by ops before the store goes live, not uploaded
+/// through a public form.
+model MerchantApplication {
+  id             String            @id @default(cuid())
+  businessName   String
+  legalForm      String
+  registrationNo String?
+  vatId          String?
+  street         String
+  houseNumber    String
+  postalCode     String
+  city           String
+  latitude       Float?
+  longitude      Float?
+  storeType      MerchantType
+  website        String?
+  menuUrl        String?
+  contactName    String
+  contactEmail   String
+  contactPhone   String
+  /// DSA Art. 30(1)(e): the trader's commitment to offer only compliant products.
+  selfCertifiedAt DateTime
+  status         ApplicationStatus @default(SUBMITTED)
+  reviewNote     String?
+  reviewedBy     String?
+  reviewedAt     DateTime?
+  merchantId     String?           @unique
+  createdAt      DateTime          @default(now())
+
+  @@index([status, createdAt])
+}
+
+/// Someone applying to deliver. Couriers are employed (see the compliance doc,
+/// §8), so this is a job application under §26 BDSG: only what is needed to
+/// decide on hiring. Right-to-work documents are checked at contract signing.
+model CourierApplication {
+  id            String            @id @default(cuid())
+  firstName     String
+  lastName      String
+  email         String
+  phone         String
+  cityId        String
+  vehicle       VehicleType
+  dateOfBirth   DateTime
+  hoursPerWeek  Int
+  /// Self-declared; verified with documents before the contract is signed.
+  rightToWork   Boolean
+  status        ApplicationStatus @default(SUBMITTED)
+  reviewNote    String?
+  reviewedBy    String?
+  reviewedAt    DateTime?
+  courierId     String?           @unique
+  createdAt     DateTime          @default(now())
+
+  @@index([status, createdAt])
+  @@index([email])
+}
+
+/// One-time link to set a password, for merchant staff and couriers approved
+/// through an application. Only the hash is stored.
+model AccountSetupToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  /// MERCHANT_STAFF | COURIER
+  kind      String
+  subjectId String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([subjectId])
 }

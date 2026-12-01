@@ -17,6 +17,10 @@ import { PlusScreen } from "./src/screens/PlusScreen";
 import { ReferralScreen } from "./src/screens/ReferralScreen";
 import { RecurringScreen } from "./src/screens/RecurringScreen";
 import { GroupOrderScreen } from "./src/screens/GroupOrderScreen";
+import { SearchScreen } from "./src/screens/SearchScreen";
+import { PaymentMethodsScreen } from "./src/screens/PaymentMethodsScreen";
+import { ReportIssueScreen } from "./src/screens/ReportIssueScreen";
+import { ReceiptScreen } from "./src/screens/ReceiptScreen";
 
 import type { RootStackParamList } from "./src/lib/navigation";
 
@@ -55,6 +59,10 @@ export default function App() {
         <Stack.Screen name="Referral" component={ReferralScreen} options={{ title: "Freunde einladen" }} />
         <Stack.Screen name="Recurring" component={RecurringScreen} options={{ title: "Daueraufträge" }} />
         <Stack.Screen name="GroupOrder" component={GroupOrderScreen} options={{ title: "Gruppenbestellung" }} />
+        <Stack.Screen name="Search" component={SearchScreen} options={{ title: "Suche" }} />
+        <Stack.Screen name="PaymentMethods" component={PaymentMethodsScreen} options={{ title: "Zahlungsarten" }} />
+        <Stack.Screen name="ReportIssue" component={ReportIssueScreen} options={{ title: "Problem melden" }} />
+        <Stack.Screen name="Receipt" component={ReceiptScreen} options={{ title: "Rechnung" }} />
       </Stack.Navigator>
     </NavigationContainer>
   );

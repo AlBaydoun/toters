@@ -23,6 +23,10 @@ export type RootStackParamList = {
   Recurring: undefined;
   /** With a group id for a member; without one it shows join-by-code. */
   GroupOrder: { groupId?: string } | undefined;
+  Search: { latitude: number; longitude: number; merchantId?: string };
+  PaymentMethods: undefined;
+  ReportIssue: { orderId: string };
+  Receipt: { orderId: string };
   Waitlist: undefined;
 };
 

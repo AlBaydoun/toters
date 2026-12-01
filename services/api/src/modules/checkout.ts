@@ -13,6 +13,10 @@ import { correlationId } from "../lib/observability.js";
 import { spendWallet } from "./wallet.js";
 import { InsufficientCreditError } from "../lib/ledger.js";
 import {
+  DROPOFF_OPTIONS,
+  MAX_DROPOFF_NOTE,
+  validateDropoff,
+  dropoffProblemMessage,
   apportion,
   deliveryTreatmentFor,
   multiStore,
@@ -31,6 +35,13 @@ const quoteBody = z.object({
   useCredit: z.boolean().default(false),
   fulfilmentMode: z.enum(["ASAP", "SCHEDULED"]).default("ASAP"),
   scheduledFor: z.string().datetime().optional(),
+  /** "Leave at the door", "don't ring", plus a free-text note for the courier. */
+  dropoff: z
+    .object({
+      options: z.array(z.enum(DROPOFF_OPTIONS)).max(DROPOFF_OPTIONS.length).default([]),
+      note: z.string().trim().max(MAX_DROPOFF_NOTE).optional(),
+    })
+    .optional(),
 });
 
 export default async function checkoutRoutes(app: FastifyInstance) {
@@ -155,6 +166,18 @@ export async function placeOrder(
       throw badRequest("SLOT_REQUIRED", "Pick a delivery slot.");
     }
 
+    // Delivery instructions. Cash is checked again when the payment method is
+    // chosen; here the age rule already applies.
+    const dropoff = validateDropoff({
+      options: body.dropoff?.options ?? [],
+      note: body.dropoff?.note ?? null,
+      requiredAge: quote.requiredAge,
+      cashPayment: false,
+    });
+    if (!dropoff.ok) {
+      throw badRequest(`DROPOFF_${dropoff.problem}`, dropoffProblemMessage(dropoff.problem));
+    }
+
     // Risk gate. A BLOCK stops the order; a REVIEW is allowed through, because
     // holding a hungry customer's dinner behind a manual queue costs more trust
     // than the fraud it prevents. The review case is still opened, and the
@@ -224,6 +247,8 @@ export async function placeOrder(
           etaFeatures: etaFeatures as never,
           subscriptionSavings: subscriptionSavings ?? undefined,
           multiStore: isMultiStore,
+          dropoffOptions: dropoff.options,
+          dropoffNote: body.dropoff?.note || null,
           // Each store sells its own goods and must invoice for them; Liefero
           // invoices the delivery (§14 UStG). One combined receipt cannot do.
           invoiceSplit: isMultiStore ? (invoicesFor(cart.items, storeIds, quote) as never) : undefined,

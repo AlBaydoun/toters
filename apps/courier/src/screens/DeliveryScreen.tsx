@@ -112,6 +112,10 @@ export function DeliveryScreen({ route, navigation }: ScreenProps<"Delivery">) {
 
       <View style={styles.stop}>
         <Text style={styles.stopTitle}>Übergabe: {job.dropoff.street}</Text>
+        {job.dropoff.instructions.length > 0 ? (
+          <Text style={styles.done}>{job.dropoff.instructions.join(" · ")}</Text>
+        ) : null}
+        {job.dropoff.orderNote ? <Text style={styles.status}>„{job.dropoff.orderNote}“</Text> : null}
         <Text style={styles.status}>
           {[job.dropoff.floor && `Etage ${job.dropoff.floor}`, job.dropoff.entryCode && `Code ${job.dropoff.entryCode}`]
             .filter(Boolean)

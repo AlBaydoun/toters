@@ -297,3 +297,53 @@ Postgres that:
 - an unwind that runs twice restores credit once;
 - refunds are staff-only, capped at what was paid, and go back to the bucket
   the money came from.
+
+## 14. Search, recommendations, support, receipts, onboarding
+
+- **Recommendations: DSA Art. 27 and GDPR Art. 21.** Every recommended item
+  carries the reason it is shown ("Hast du schon 3× bestellt", "Oft bestellt in
+  deiner Nähe"). The main parameters are stated in plain language next to the
+  switch (`recommendations.MAIN_PARAMETERS`), and paid placement does not affect
+  them. Recommendations drawn from someone's own order history rely on
+  legitimate interest, so the customer can object with one switch. With it off,
+  only an aggregate "popular near you" list is shown, built from nothing about
+  them.
+- **Faulty goods: money back, not credit only (§437, §439, §346 BGB).** When a
+  customer reports a missing, wrong or damaged item, they choose between a
+  refund to how they paid and wallet credit. Both are offered with equal
+  weight. Many delivery apps refund as credit only; in Germany that term would
+  not hold up against a consumer. The 48-hour reporting window is for the in-app
+  self-service path only; the app says the legal rights are unaffected. Claims
+  up to €15 that are plausible (counted, risk-checked, at most two in 30 days)
+  are refunded immediately. Larger ones go to a person, with a 48-hour answer
+  promise that the staff queue is sorted by. A declined claim must give the
+  customer a reason.
+- **Receipts (§14 UStG, §33 UStDV).** Each supplier invoices its own supply.
+  A restaurant order produces two documents in one email: the restaurant's
+  invoice for the food, issued by Liefero in its name and for its account
+  (§14(2) sentence 4 UStG), and Liefero's own invoice for the fees. Wallet credit
+  is shown as a means of payment, because it is a multi-purpose voucher and VAT
+  is due on the full price. Tips are listed separately as non-taxable. The same
+  invoices are available in the app for customers without an email address.
+- **The §312k cancellation confirmation is now emailed** (a durable medium),
+  stating the contract, when the notice arrived and when it takes effect.
+- **Delivery instructions and JuSchG.** "Leave at the door" is refused for
+  age-restricted orders, which must be handed to a person whose ID was checked,
+  and for cash orders. The free-text note is deleted after 90 days, like chat.
+- **Shop applications: DSA Art. 30.** The form collects the trader's name,
+  legal form, register and VAT numbers, address and contact details, plus the
+  self-certification required by Art. 30(1)(e). An approved shop is created as
+  PENDING_VERIFICATION and cannot sell until ops has verified its identity
+  document and payout account; those are not collected through a public form.
+- **Courier applications: §26 BDSG.** These are job applications, so the form
+  asks only for what hiring needs. Applicants must be 18 or over, because
+  couriers check IDs for alcohol and the Youth Employment Protection Act
+  (JArbSchG) would otherwise apply. Rejected applications are deleted after six
+  months, long enough to answer a discrimination claim under the General Equal
+  Treatment Act (AGG). Right-to-work documents are checked when the contract is
+  signed.
+- **Removing a saved card** detaches it at the PSP and clears our token. The row
+  is kept because past payments refer to it, and the fingerprint stays for
+  shared-card fraud checks.
+- **The retention sweep now actually runs, daily.** It had been written but
+  never scheduled, so none of the deadlines in this document were being met.

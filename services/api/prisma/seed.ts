@@ -147,8 +147,22 @@ async function main() {
     },
   });
 
+  // A working courier for local development. Real couriers arrive through an
+  // application and a one-time setup link.
+  await prisma.courier.upsert({
+    where: { email: "kurier@liefero.example" },
+    update: {},
+    create: {
+      firstName: "Kim", lastName: "Kurier", email: "kurier@liefero.example", phone: "+4915100000000",
+      cityId: city.id, vehicle: "E_BIKE", status: "ACTIVE",
+      passwordHash: await argon2.hash("liefero-dev-passwort"),
+      ageCheckCertifiedAt: new Date(),
+    },
+  });
+
   console.log(`Seeded ${city.name}: zone ${zone.name}, merchant ${merchant.name}`);
   console.log("Merchant console login: chef@kleinekueche.example / liefero-dev-passwort");
+  console.log("Courier app login: kurier@liefero.example / liefero-dev-passwort");
 }
 
 main()

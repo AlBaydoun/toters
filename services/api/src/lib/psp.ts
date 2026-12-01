@@ -63,6 +63,11 @@ export interface Psp {
    * on an intent that is already cancelled.
    */
   void(providerRef: string, idempotencyKey?: string): Promise<void>;
+  /**
+   * Forget a saved payment method at the PSP, when the customer removes it.
+   * Removing it only from our own list would leave a chargeable token behind.
+   */
+  detachMethod(methodRef: string): Promise<void>;
 }
 
 export class OverCaptureError extends Error {
@@ -119,6 +124,10 @@ export class FakePsp implements Psp {
     if (!record) throw new Error(`Unknown authorisation ${providerRef}`);
     if (amount > record.captured) throw new Error("Cannot refund more than was captured");
     return { providerRef, refundedAmount: amount };
+  }
+
+  async detachMethod(_methodRef: string): Promise<void> {
+    // Nothing is stored for methods in the fake.
   }
 
   async void(providerRef: string, _key?: string): Promise<void> {
@@ -216,6 +225,10 @@ export class StripePsp implements Psp {
       "metadata[reason]": reason,
     });
     return { providerRef: refund.id, refundedAmount: refund.amount };
+  }
+
+  async detachMethod(methodRef: string): Promise<void> {
+    await this.call(`payment_methods/${methodRef}/detach`, {});
   }
 
   async void(providerRef: string, idempotencyKey?: string): Promise<void> {

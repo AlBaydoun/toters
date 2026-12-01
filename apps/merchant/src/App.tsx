@@ -4,11 +4,24 @@ import { LoginScreen } from "./screens/LoginScreen";
 import { QueueScreen } from "./screens/QueueScreen";
 import { MenuScreen } from "./screens/MenuScreen";
 import { StatementScreen } from "./screens/StatementScreen";
+import { ApplyScreen } from "./screens/ApplyScreen";
+import { SetupScreen } from "./screens/SetupScreen";
+
+/** Read the setup token from the URL fragment once, then clear it from the address bar. */
+function takeSetupToken(): string | null {
+  const match = /[#&]token=([^&]+)/.exec(window.location.hash);
+  if (!match || !window.location.pathname.endsWith("/setup")) return null;
+  window.history.replaceState(null, "", window.location.pathname);
+  return decodeURIComponent(match[1]!);
+}
 
 type Tab = "queue" | "menu" | "statement";
 
 export default function App() {
   const [signedIn, setSignedIn] = useState(isSignedIn());
+  const [setupToken, setSetupToken] = useState<string | null>(() => takeSetupToken());
+  const [applying, setApplying] = useState(() => window.location.pathname.endsWith("/partner-werden"));
+  const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("queue");
   const [store, setStore] = useState<StoreInfo | null>(null);
 
@@ -24,8 +37,34 @@ export default function App() {
 
   useEffect(() => { void loadStore(); }, [loadStore]);
 
+  if (setupToken) {
+    return (
+      <SetupScreen
+        token={setupToken}
+        onDone={(accountType) => {
+          setSetupToken(null);
+          setNotice(accountType === "COURIER"
+            ? "Passwort gespeichert. Melde dich jetzt in der Kurier-App an."
+            : "Passwort gespeichert. Du kannst dich jetzt anmelden.");
+        }}
+      />
+    );
+  }
+
+  if (!signedIn && applying) {
+    return <ApplyScreen onBack={() => setApplying(false)} />;
+  }
+
   if (!signedIn) {
-    return <LoginScreen onSignedIn={() => setSignedIn(true)} />;
+    return (
+      <>
+        {notice ? <div className="card" style={{ maxWidth: 380, margin: "24px auto 0" }}>{notice}</div> : null}
+        <LoginScreen onSignedIn={() => setSignedIn(true)} />
+        <p style={{ textAlign: "center" }}>
+          <button className="btn-secondary" onClick={() => setApplying(true)}>Noch kein Partner? Jetzt bewerben</button>
+        </p>
+      </>
+    );
   }
 
   return (

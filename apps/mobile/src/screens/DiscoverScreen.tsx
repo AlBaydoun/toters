@@ -5,6 +5,7 @@ import { formatEur } from "@liefero/shared";
 import { theme } from "../lib/theme";
 import { api, type MerchantCard } from "../lib/api";
 import type { ScreenProps } from "../lib/navigation";
+import { Recommendations } from "../components/Recommendations";
 
 const VERTICALS = [
   { key: undefined, label: "Alles" },
@@ -13,6 +14,15 @@ const VERTICALS = [
   { key: "CAFE", label: "Café" },
   { key: "PHARMACY", label: "Apotheke" },
   { key: "RETAIL", label: "Shops" },
+] as const;
+
+const ACCOUNT_LINKS = [
+  { route: "Plus", label: "Liefero Plus" },
+  { route: "Wallet", label: "Guthaben" },
+  { route: "PaymentMethods", label: "Zahlungsarten" },
+  { route: "Recurring", label: "Daueraufträge" },
+  { route: "GroupOrder", label: "Gruppenbestellung" },
+  { route: "Referral", label: "Freunde einladen" },
 ] as const;
 
 /**
@@ -100,6 +110,34 @@ export function DiscoverScreen({ navigation }: ScreenProps<"Discover">) {
         ))}
       </ScrollView>
 
+      {coords ? (
+        <Pressable
+          style={styles.searchBar}
+          onPress={() => navigation.navigate("Search", coords)}
+          accessibilityRole="search"
+        >
+          <Text style={styles.searchText}>Produkte suchen …</Text>
+        </Pressable>
+      ) : null}
+
+      {coords ? (
+        <Recommendations
+          latitude={coords.latitude}
+          longitude={coords.longitude}
+          onOpenStore={(slug) => navigation.navigate("Merchant", { slug })}
+        />
+      ) : null}
+
+      {/* One row to everything account-shaped. Without it these screens were
+          reachable only from code. */}
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filtersContent}>
+        {ACCOUNT_LINKS.map((link) => (
+          <Pressable key={link.route} style={styles.chip} onPress={() => navigation.navigate(link.route as never)}>
+            <Text style={styles.chipText}>{link.label}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+
       <Pressable style={styles.bonusCard} onPress={() => navigation.navigate("Bonus")}>
         <Text style={styles.bonusTitle}>Bonus</Text>
         <Text style={styles.bonusSubtitle}>
@@ -153,6 +191,11 @@ export function DiscoverScreen({ navigation }: ScreenProps<"Discover">) {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: theme.colors.background },
+  searchBar: {
+    marginHorizontal: theme.spacing(2), marginTop: theme.spacing(1.5), padding: theme.spacing(1.5),
+    borderRadius: theme.radius.md, backgroundColor: theme.colors.surface, borderWidth: 1, borderColor: theme.colors.border,
+  },
+  searchText: { ...theme.type.body, color: theme.colors.textMuted },
   centred: { flex: 1, alignItems: "center", justifyContent: "center", padding: theme.spacing(3) },
   filters: { flexGrow: 0, borderBottomWidth: 1, borderBottomColor: theme.colors.border },
   filtersContent: { paddingHorizontal: theme.spacing(2), paddingVertical: theme.spacing(1.5), gap: theme.spacing(1) },

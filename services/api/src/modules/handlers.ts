@@ -6,6 +6,7 @@ import { awardCashback } from "./cashback.js";
 import { trainEta, recordPrep, predictPrep } from "../lib/intelligence.js";
 import { releaseOrderFunds } from "../lib/settlement.js";
 import { qualifyReferral } from "./referrals.js";
+import { registerEmailHandlers } from "./emails.js";
 import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
 
 /**
@@ -22,6 +23,8 @@ import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
  * still double-credit on a partial-failure retry.
  */
 export function registerHandlers(): void {
+  registerEmailHandlers();
+
   /**
    * Loyalty points. Idempotent via awardOrderRewards' own check that the order
    * is delivered, plus the ledger being append-only per order.

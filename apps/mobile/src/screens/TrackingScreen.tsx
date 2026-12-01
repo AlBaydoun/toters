@@ -126,6 +126,17 @@ export function TrackingScreen({ route, navigation }: ScreenProps<"Tracking">) {
         </Pressable>
       ) : null}
 
+      {(tracking.status === "DELIVERED" || tracking.status === "SETTLED") ? (
+        <View style={{ flexDirection: "row", gap: 16 }}>
+          <Pressable onPress={() => navigation.navigate("ReportIssue", { orderId })} accessibilityRole="button">
+            <Text style={styles.reviewText}>Problem melden</Text>
+          </Pressable>
+          <Pressable onPress={() => navigation.navigate("Receipt", { orderId })} accessibilityRole="button">
+            <Text style={styles.reviewText}>Rechnung</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {(tracking.status === "DELIVERED" || tracking.status === "SETTLED") && tracking.courier ? (
         <Pressable
           style={styles.tipButton}

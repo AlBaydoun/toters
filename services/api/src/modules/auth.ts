@@ -84,12 +84,21 @@ export default async function authRoutes(app: FastifyInstance) {
       throw unauthorized("Session expired. Sign in again.");
     }
 
-    // Rotate on every use: a replayed token is then detectably stale.
-    await prisma.refreshToken.update({
-      where: { id: stored.id },
+    // Rotate on every use: a replayed token is then detectably stale. The
+    // claim is conditional, so two concurrent refreshes with the same token
+    // cannot both succeed.
+    const rotated = await prisma.refreshToken.updateMany({
+      where: { id: stored.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
-    return issueTokens(app, stored.userId, "CUSTOMER");
+    if (rotated.count !== 1) throw unauthorized("Session expired. Sign in again.");
+
+    // The same identity as the session being refreshed. This used to reissue
+    // every session as a customer's.
+    return issueTokens(app, stored.subjectId, stored.actor, {
+      ...(stored.merchantId ? { merchantId: stored.merchantId } : {}),
+      ...(stored.courierId ? { courierId: stored.courierId } : {}),
+    });
   });
 
   /**
@@ -138,11 +147,19 @@ export default async function authRoutes(app: FastifyInstance) {
       .parse(request.body);
 
     const courier = await prisma.courier.findUnique({ where: { email } });
-    // Couriers are onboarded by ops; there is no self-serve password yet, so
-    // this verifies against the same dummy hash until that lands.
-    const ok = courier ? await argon2.verify(DUMMY_HASH, password).catch(() => false) : false;
-    if (!courier || !ok) throw unauthorized("Incorrect email or password.");
-    if (courier.status !== "ACTIVE") throw forbidden("This courier account isn't active.");
+    // The courier's own password, set through their setup link. This used to
+    // verify every courier against a placeholder hash, so nobody could sign in.
+    // Unknown accounts and accounts without a password still cost one argon2
+    // verification, so timing does not reveal which emails exist.
+    const ok = await argon2.verify(courier?.passwordHash ?? DUMMY_HASH, password).catch(() => false);
+    if (!courier || !courier.passwordHash || !ok) throw unauthorized("Incorrect email or password.");
+    if (courier.status !== "ACTIVE") {
+      throw forbidden(
+        courier.status === "ONBOARDING"
+          ? "Dein Konto wird nach Vertrag und Einweisung freigeschaltet."
+          : "This courier account isn't active.",
+      );
+    }
 
     const tokens = await issueTokens(app, courier.id, "COURIER", { courierId: courier.id });
     return { ...tokens, courier: { id: courier.id, firstName: courier.firstName } };
@@ -150,7 +167,7 @@ export default async function authRoutes(app: FastifyInstance) {
 
   app.post("/auth/logout", { preHandler: app.requireAuth }, async (request) => {
     await prisma.refreshToken.updateMany({
-      where: { userId: request.userId!, revokedAt: null },
+      where: { subjectId: request.userId!, actor: request.actorType!, revokedAt: null },
       data: { revokedAt: new Date() },
     });
     return { ok: true };
@@ -179,7 +196,12 @@ async function issueTokens(
 
   await prisma.refreshToken.create({
     data: {
-      userId,
+      subjectId: userId,
+      actor,
+      merchantId: extra.merchantId ?? null,
+      courierId: extra.courierId ?? null,
+      // Only a customer's id is a User; staff and couriers live elsewhere.
+      userId: actor === "CUSTOMER" ? userId : null,
       tokenHash: sha256(refreshToken),
       expiresAt: new Date(Date.now() + env.REFRESH_TOKEN_TTL * 1000),
     },

@@ -107,6 +107,17 @@ export interface Statement {
 }
 
 export const api = {
+  /** Public: no account yet. */
+  applyAsPartner: (body: PartnerApplication) =>
+    request<{ id: string; message: string }>("/partners/applications", { method: "POST", body: JSON.stringify(body) }),
+
+  /** Public: the one-time link from the approval email. */
+  setupPassword: (token: string, password: string) =>
+    request<{ ok: true; accountType: string }>("/auth/setup-password", {
+      method: "POST",
+      body: JSON.stringify({ token, password }),
+    }),
+
   async login(email: string, password: string) {
     const result = await request<{
       accessToken: string;
@@ -173,3 +184,21 @@ export const api = {
   statement: (from: string, to: string) =>
     request<Statement>(`/merchant/statement?from=${from}&to=${to}`),
 };
+
+export interface PartnerApplication {
+  businessName: string;
+  legalForm: string;
+  registrationNo?: string;
+  vatId?: string;
+  street: string;
+  houseNumber: string;
+  postalCode: string;
+  city: string;
+  storeType: "RESTAURANT" | "CAFE" | "GROCERY" | "PHARMACY" | "RETAIL" | "CONVENIENCE";
+  website?: string;
+  menuUrl?: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone: string;
+  selfCertification: true;
+}

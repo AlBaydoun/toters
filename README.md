@@ -57,11 +57,12 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 173 shared + 30 API unit tests
+npm test                           # 180 shared + 30 API unit tests
 npm run typecheck                  # API, customer app, courier app, merchant console
 
-# Integration tests against a real PostGIS (24 tests: SQL, money, subscriptions,
-# referrals, recurring, group and multi-store orders)
+# Integration tests against a real PostGIS (34 tests: SQL, money, subscriptions,
+# referrals, recurring, group and multi-store orders, search, recommendations,
+# cards, delivery instructions, issue reports, receipts, onboarding)
 export DATABASE_URL=postgresql://liefero:liefero@localhost:5432/liefero?schema=public
 npm run migrate:deploy -w @liefero/api
 NODE_ENV=test JWT_ACCESS_SECRET=dev-access-secret JWT_REFRESH_SECRET=dev-refresh-secret \
@@ -157,6 +158,28 @@ own card. The platform never moves money between users.
 fee. Each shop sees and progresses only its own part, the courier confirms each
 pickup, hot food is collected last, and each seller issues its own invoice.
 
+**Search** — products across every store that delivers to you, or within one
+store. "kase" and "kaese" both find "Käse".
+
+**Recommendations** — "Nochmal bestellen" and "Beliebt in deiner Nähe", each
+with the reason it is shown, and a switch to turn off recommendations from your
+own orders (DSA Art. 27, GDPR Art. 21).
+
+**Problem reports** — missing, wrong or damaged items, refunded either to the
+card or as credit, whichever the customer chooses. Small claims are refunded
+immediately; larger ones go to a staff queue with a 48-hour promise.
+
+**Receipts** — emailed on delivery: the shop's invoice for the goods and
+Liefero's for the fees, as German VAT law requires. Also available in the app.
+
+**Onboarding** — public application forms for shops (collecting the trader
+information DSA Art. 30 requires) and couriers, staff review, and one-time
+links to set a password. Shops start unverified; couriers start inactive until
+their contract is signed.
+
+**Cards and delivery instructions** — remove a card or change the default;
+add "leave at the door", "don't ring" and a note to each order.
+
 ### Payments: what "built" means here
 
 The flow is complete and tested — authorise at placement, capture at delivery,
@@ -195,6 +218,18 @@ leak":
 
 Each one now has a regression test against a real database.
 
+Building the Toters-parity features surfaced four more:
+
+- **Merchant and courier sign-in never worked.** Every session token needed a
+  customer account, so staff and courier logins failed with a 500. Courier
+  passwords were also checked against a placeholder hash, and the courier app
+  had no sign-in screen.
+- **Token refresh turned every session into a customer session**, so a
+  merchant was silently downgraded after 15 minutes.
+- **Every malformed request returned 500** instead of a 400 that says what was
+  wrong, because the error handler did not recognise validation errors.
+- **The GDPR retention sweep was never scheduled.**
+
 ## Not built
 
 - Push notifications (chat currently relies on a WebSocket plus a poll fallback,
@@ -203,18 +238,17 @@ Each one now has a regression test against a real database.
 - Media storage is in-memory (`MemoryStorage`); swap in an S3-compatible
   EU-region bucket before any real use
 - Points expiry is recorded per transaction but nothing sweeps expired points yet
-- The retention sweep exists but nothing schedules it
 - Merchant staff invite/management UI — accounts are created by seed or ops
 - Wallet credit cannot be used on group orders yet. Shares are card-only, so an
   unwind never has to return several people's credit at once.
 - Store-side partial rejection in a multi-store basket: either shop rejecting
   cancels the whole order
-- Emails and push for the events already emitted (subscription confirmations,
-  recurring reminders, referral payouts). The events are in the outbox; nothing
-  sends them yet. The §312k cancellation confirmation has to be sent on a durable
-  medium before launch.
-- Courier passwords are not yet self-serve; `/auth/courier/login` verifies
-  against a placeholder hash until onboarding lands
+- Push notifications for the emailed events. Email goes through Brevo (EU) and
+  has not been tried against a live Brevo account yet; without an API key it is
+  kept in memory.
+- Photos on problem reports are accepted by the API but the app has no upload
+  step for them yet.
+- Staff review (support queue, applications) is API-only; there is no admin UI.
 
 ## Legal note
 

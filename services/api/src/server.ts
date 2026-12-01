@@ -3,6 +3,7 @@ import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
 import rateLimit from "@fastify/rate-limit";
 import { randomUUID } from "node:crypto";
+import { ZodError } from "zod";
 import { env } from "./lib/env.js";
 import { deliverBatch } from "./lib/outbox.js";
 import { registerHandlers } from "./modules/handlers.js";
@@ -10,6 +11,11 @@ import subscriptionRoutes, { runSubscriptionBilling } from "./modules/subscripti
 import referralRoutes, { runReferralPayouts } from "./modules/referrals.js";
 import recurringRoutes, { runRecurringOrders } from "./modules/recurring.js";
 import groupOrderRoutes, { expireGroupOrders } from "./modules/group-orders.js";
+import discoveryRoutes from "./modules/discovery.js";
+import supportRoutes from "./modules/support.js";
+import emailRoutes from "./modules/emails.js";
+import onboardingRoutes from "./modules/onboarding.js";
+import { runRetentionSweep } from "./modules/retention.js";
 import {
   withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
   flushMetrics, observe, increment,
@@ -160,6 +166,23 @@ function startRecurringWorker(app: Awaited<ReturnType<typeof Fastify>>, interval
   return () => clearInterval(timer);
 }
 
+/**
+ * Daily retention sweep (GDPR Art. 5(1)(e)). Written long ago and never
+ * scheduled, which meant none of its deadlines were actually kept.
+ */
+function startRetentionWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 86_400_000) {
+  const run = async () => {
+    const report = await runRetentionSweep().catch((error) => {
+      app.log.error({ err: error }, "retention sweep failed");
+      return null;
+    });
+    if (report) app.log.info({ report }, "retention sweep");
+  };
+  const timer = setInterval(() => void run(), intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 function startRewardsWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 3_600_000) {
   const run = async () => {
     const report = await runSubscriptionBilling().catch((error) => {
@@ -227,6 +250,17 @@ export async function buildServer() {
         error: { code: error.code, message: error.message, details: error.details },
       });
     }
+    // Routes validate with zod. Without this, every malformed request in the
+    // API answered 500 "Something went wrong" instead of saying what was wrong.
+    if (error instanceof ZodError) {
+      return reply.code(400).send({
+        error: {
+          code: "VALIDATION_ERROR",
+          message: error.issues[0]?.message ?? "Invalid request.",
+          details: error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+        },
+      });
+    }
     if ((error as { validation?: unknown }).validation) {
       const message = error instanceof Error ? error.message : "Invalid request.";
       return reply.code(400).send({ error: { code: "VALIDATION_ERROR", message } });
@@ -246,7 +280,7 @@ export async function buildServer() {
   const stopWorker = env.NODE_ENV === "test" ? () => undefined : startOutboxWorker(app);
   const backgroundWorkers = env.NODE_ENV === "test"
     ? []
-    : [startDispatchWorker(app), startForecastWorker(app), startRewardsWorker(app), startRecurringWorker(app)];
+    : [startDispatchWorker(app), startForecastWorker(app), startRewardsWorker(app), startRecurringWorker(app), startRetentionWorker(app)];
 
   // Drain before exit so a deploy does not leave events and metrics stranded.
   app.addHook("onClose", async () => {
@@ -282,6 +316,10 @@ export async function buildServer() {
   await app.register(referralRoutes, { prefix: "/v1" });
   await app.register(recurringRoutes, { prefix: "/v1" });
   await app.register(groupOrderRoutes, { prefix: "/v1" });
+  await app.register(discoveryRoutes, { prefix: "/v1" });
+  await app.register(supportRoutes, { prefix: "/v1" });
+  await app.register(emailRoutes, { prefix: "/v1" });
+  await app.register(onboardingRoutes, { prefix: "/v1" });
 
   return app;
 }

@@ -24,3 +24,7 @@ export * from "./wage.js";
 export * from "./age.js";
 export * from "./dispatch.js";
 export * from "./i18n.js";
+export * as search from "./search.js";
+export * as recommendations from "./recommend.js";
+export * from "./dropoff.js";
+export * as support from "./support.js";

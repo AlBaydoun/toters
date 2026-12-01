@@ -128,7 +128,13 @@ export const api = {
   quote: (addressId: string, opts: { promoCode?: string; tipAmount?: number; useCredit?: boolean } = {}) =>
     request<Quote>("/checkout/quote", { method: "POST", body: JSON.stringify({ addressId, ...opts }) }),
 
-  checkout: (addressId: string, opts: { promoCode?: string; tipAmount?: number; useCredit?: boolean } = {}) =>
+  checkout: (
+    addressId: string,
+    opts: {
+      promoCode?: string; tipAmount?: number; useCredit?: boolean;
+      dropoff?: { options: DropoffOption[]; note?: string };
+    } = {},
+  ) =>
     request<CheckoutResult>("/checkout", { method: "POST", body: JSON.stringify({ addressId, ...opts }) }),
 
   orders: () => request<OrderSummary[]>("/orders"),
@@ -214,6 +220,44 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // --- Search and recommendations -----------------------------------------
+  search: (latitude: number, longitude: number, q: string, merchantId?: string) =>
+    request<SearchResponse>(
+      `/search?latitude=${latitude}&longitude=${longitude}&q=${encodeURIComponent(q)}${merchantId ? `&merchantId=${merchantId}` : ""}`,
+    ),
+  recommendations: (latitude: number, longitude: number) =>
+    request<RecommendationsResponse>(`/me/recommendations?latitude=${latitude}&longitude=${longitude}`),
+  setPersonalisedRecommendations: (on: boolean) =>
+    request<{ personalisedRecommendations: boolean }>("/me/preferences", {
+      method: "PATCH",
+      body: JSON.stringify({ personalisedRecommendations: on }),
+    }),
+
+  // --- Payment methods -------------------------------------------------------
+  paymentMethods: () => request<SavedPaymentMethod[]>("/me/payment-methods"),
+  makeDefaultPaymentMethod: (id: string) =>
+    request<{ id: string }>(`/me/payment-methods/${id}/default`, { method: "POST", body: "{}" }),
+  removePaymentMethod: (id: string) =>
+    request<{ removed: true; newDefaultId?: string | null; subscriptionMovedTo?: string | null; pausedRecurring: number }>(
+      `/me/payment-methods/${id}`,
+      { method: "DELETE" },
+    ),
+
+  // --- Problems and receipts ---------------------------------------------------
+  reportIssue: (
+    orderId: string,
+    body: {
+      kind: IssueKind; remedy: "REFUND_TO_PAYMENT" | "CREDIT";
+      items: { orderItemId: string; quantity: number }[]; description?: string; photoMediaIds?: string[];
+    },
+  ) =>
+    request<{ id: string; status: "OPEN" | "RESOLVED"; refunded?: number; respondBy?: string; claimedAmount?: number }>(
+      `/orders/${orderId}/issues`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  myIssues: () => request<IssueSummary[]>("/me/issues"),
+  receipt: (orderId: string) => request<{ subject: string; text: string }>(`/orders/${orderId}/receipt`),
 
   // --- Liefero Plus -------------------------------------------------------
   plans: () => request<Plan[]>("/plans"),
@@ -466,6 +510,8 @@ export interface Tracking {
     durationSeconds: number;
   } | null;
   timeline: { status: string; at: string }[];
+  lines: { id: string; name: string; quantity: number; lineTotal: number }[];
+  deliveredAt: string | null;
   cancellation: { tier: string; customerMayCancel: boolean; explanationKey: string };
 }
 
@@ -542,4 +588,41 @@ export interface GroupOrder {
     items: { productId: string; quantity: number; optionIds: string[]; note: string | null }[];
     amountDue: number | null;
   }[];
+}
+
+export type DropoffOption = "LEAVE_AT_DOOR" | "HAND_TO_ME" | "RING_BELL" | "DONT_RING" | "CALL_ON_ARRIVAL";
+export type IssueKind = "MISSING_ITEM" | "WRONG_ITEM" | "DAMAGED_ITEM" | "QUALITY" | "LATE" | "OTHER";
+
+export interface SearchResponse {
+  query: string;
+  results: {
+    productId: string; name: string; price: number; imageUrl: string | null; category: string | null;
+    minimumAge: number | null; sellable: boolean; distanceKm: number;
+    merchant: { id: string; slug: string; name: string; type: string } | null;
+  }[];
+}
+
+export interface RecommendedItem {
+  productId: string; name: string; price: number; imageUrl: string | null;
+  merchant: { id: string; slug: string; name: string } | null;
+  reason: string;
+}
+
+export interface RecommendationsResponse {
+  personalised: boolean;
+  orderAgain: RecommendedItem[];
+  popularNearby: RecommendedItem[];
+  yourStores: { id: string; slug: string; name: string; logoUrl: string | null }[];
+  mainParameters: string;
+}
+
+export interface SavedPaymentMethod {
+  id: string; type: string; brand: string | null; last4: string | null;
+  expiryMonth: number | null; expiryYear: number | null; isDefault: boolean;
+}
+
+export interface IssueSummary {
+  id: string; orderReference: string; kind: IssueKind; status: "OPEN" | "RESOLVED" | "REJECTED";
+  remedy: string; claimedAmount: number; refundedAmount: number; respondBy: string;
+  resolvedAt: string | null; resolutionNote: string | null;
 }

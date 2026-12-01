@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { View, Text, Pressable, ScrollView, ActivityIndicator, TextInput, StyleSheet, Alert } from "react-native";
 import { formatEur, formatRate, t } from "@liefero/shared";
 import { theme } from "../lib/theme";
-import { api, ApiError, type Quote, type CashbackPreview } from "../lib/api";
+import { api, ApiError, type Quote, type CashbackPreview, type DropoffOption } from "../lib/api";
 import { PriceBlock } from "../components/PriceBlock";
 import type { ScreenProps } from "../lib/navigation";
 
@@ -19,6 +19,8 @@ export function CheckoutScreen({ route, navigation }: ScreenProps<"Checkout">) {
   const [placing, setPlacing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cashback, setCashback] = useState<CashbackPreview | null>(null);
+  const [dropoff, setDropoff] = useState<DropoffOption[]>([]);
+  const [dropoffNote, setDropoffNote] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -62,7 +64,10 @@ export function CheckoutScreen({ route, navigation }: ScreenProps<"Checkout">) {
   async function placeOrder() {
     setPlacing(true);
     try {
-      const result = await api.checkout(addressId, { promoCode: appliedPromo, tipAmount, useCredit });
+      const result = await api.checkout(addressId, {
+        promoCode: appliedPromo, tipAmount, useCredit,
+        dropoff: { options: dropoff, note: dropoffNote.trim() || undefined },
+      });
       navigation.replace("Tracking", { orderId: result.orderId });
     } catch (e) {
       if (e instanceof ApiError) {
@@ -122,6 +127,36 @@ export function CheckoutScreen({ route, navigation }: ScreenProps<"Checkout">) {
             </Pressable>
           ))}
         </View>
+      </View>
+
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Hinweise für den Kurier</Text>
+        <View style={styles.tipRow}>
+          {DROPOFF_CHOICES.map((choice) => {
+            const on = dropoff.includes(choice.key);
+            // Alcohol and tobacco are handed to a person whose ID was checked.
+            const blocked = choice.key === "LEAVE_AT_DOOR" && quote?.requiredAge != null;
+            return (
+              <Pressable
+                key={choice.key}
+                disabled={blocked}
+                style={[styles.tipChip, on && styles.tipChipActive, blocked && { opacity: 0.4 }]}
+                onPress={() => setDropoff(toggleDropoff(dropoff, choice.key))}
+                accessibilityState={{ selected: on, disabled: blocked }}
+              >
+                <Text style={[styles.tipText, on && styles.tipTextActive]}>{choice.label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <TextInput
+          value={dropoffNote}
+          onChangeText={setDropoffNote}
+          placeholder="z. B. Hinterhaus, 2. Stock"
+          maxLength={300}
+          style={[styles.input, { marginTop: 8 }]}
+          placeholderTextColor={theme.colors.textMuted}
+        />
       </View>
 
       {quote && quote.creditApplied > 0 ? (
@@ -241,3 +276,20 @@ const styles = StyleSheet.create({
   placeButtonDisabled: { opacity: 0.6 },
   placeButtonText: { color: "#FFFFFF", fontWeight: "700", fontSize: 16 },
 });
+
+const DROPOFF_CHOICES: { key: DropoffOption; label: string }[] = [
+  { key: "LEAVE_AT_DOOR", label: "Vor der Tür abstellen" },
+  { key: "HAND_TO_ME", label: "Persönlich übergeben" },
+  { key: "RING_BELL", label: "Klingeln" },
+  { key: "DONT_RING", label: "Nicht klingeln" },
+  { key: "CALL_ON_ARRIVAL", label: "Anrufen" },
+];
+
+/** Picking one side of an either/or pair clears the other. */
+function toggleDropoff(current: DropoffOption[], key: DropoffOption): DropoffOption[] {
+  if (current.includes(key)) return current.filter((k) => k !== key);
+  const opposite: Partial<Record<DropoffOption, DropoffOption>> = {
+    LEAVE_AT_DOOR: "HAND_TO_ME", HAND_TO_ME: "LEAVE_AT_DOOR", RING_BELL: "DONT_RING", DONT_RING: "RING_BELL",
+  };
+  return [...current.filter((k) => k !== opposite[key]), key];
+}

@@ -12,6 +12,8 @@ import {
   type ActorType,
   type OrderStatus,
   multiStore,
+  DROPOFF_LABELS,
+  type DropoffOption,
 } from "@liefero/shared";
 import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
@@ -58,6 +60,7 @@ export default async function orderRoutes(app: FastifyInstance) {
           },
         },
         events: { orderBy: { createdAt: "asc" } },
+        items: { select: { id: true, nameSnapshot: true, quantity: true, lineTotal: true } },
       },
     });
     if (!order) throw notFound("Order");
@@ -141,6 +144,11 @@ export default async function orderRoutes(app: FastifyInstance) {
           }
         : null,
       timeline: order.events.map((e) => ({ status: e.status, at: e.createdAt })),
+      // The customer's own lines, so a problem can be reported against them.
+      lines: order.items
+        .filter((i) => i.quantity > 0)
+        .map((i) => ({ id: i.id, name: i.nameSnapshot, quantity: i.quantity, lineTotal: i.lineTotal })),
+      deliveredAt: order.deliveredAt,
       cancellation: cancellationPolicyFor(order.status as OrderStatus),
     };
   });
@@ -274,6 +282,9 @@ export default async function orderRoutes(app: FastifyInstance) {
       // Hot food is collected last, so it travels least.
       pickups: stores,
       dropoff: {
+        // This order's instructions first, then the address's standing note.
+        instructions: order.dropoffOptions.map((o) => DROPOFF_LABELS[o as DropoffOption] ?? o),
+        orderNote: order.dropoffNote,
         street: `${order.address.street} ${order.address.houseNumber}`,
         floor: order.address.floor,
         entryCode: order.address.entryCode,

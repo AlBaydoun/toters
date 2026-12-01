@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { AppError, badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, OverCaptureError, type PspRail } from "../lib/psp.js";
-import { applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
+import { applyBps, cancellationPolicyFor, dropoffProblemMessage, type OrderStatus } from "@liefero/shared";
 import { clawbackCashback } from "./cashback.js";
 import { grantCredit } from "../lib/ledger.js";
 import { releaseOrderFunds, cancellationChargeFor, planUnwind } from "../lib/settlement.js";
@@ -151,70 +151,7 @@ export default async function paymentRoutes(app: FastifyInstance) {
       })
       .parse(request.body);
 
-    const order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: { payments: true, creditEntries: true },
-    });
-    if (!order) throw notFound("Order");
-
-    const payment = order.payments.find((p) => p.status === "CAPTURED" || p.status === "PARTIALLY_REFUNDED");
-    const cardCaptured = order.payments.reduce((sum, p) => sum + p.capturedAmount, 0);
-    const cardRefunded = order.payments.reduce((sum, p) => sum + p.refundedAmount, 0);
-
-    const net = (reason: string, bucket?: string) =>
-      order.creditEntries
-        .filter((e) => e.reason === reason && (bucket == null || e.bucket === bucket))
-        .reduce((sum, e) => sum + e.amount, 0);
-    const spentPurchased = -net("SPEND", "PURCHASED") - net("REFUND_CANCELLATION", "PURCHASED");
-    const spentGranted = -net("SPEND", "GRANTED") - net("REFUND_CANCELLATION", "GRANTED");
-    const creditRefundedPurchased = net("REFUND_GROCERY_ISSUE", "PURCHASED") + net("GOODWILL", "PURCHASED");
-    const creditRefundedGranted = net("REFUND_GROCERY_ISSUE", "GRANTED") + net("GOODWILL", "GRANTED");
-
-    const paid = cardCaptured + Math.max(0, spentPurchased) + Math.max(0, spentGranted);
-    const alreadyRefunded = cardRefunded + creditRefundedPurchased + creditRefundedGranted;
-    const refundableTotal = Math.max(0, paid - alreadyRefunded);
-    if (amount > refundableTotal) {
-      throw badRequest("REFUND_EXCEEDS_PAID", "Cannot refund more than the customer paid for this order.", {
-        refundable: refundableTotal,
-      });
-    }
-
-    const cardRefundable = (payment?.capturedAmount ?? 0) - (payment?.refundedAmount ?? 0);
-    if (!asCredit && amount > cardRefundable) {
-      throw badRequest("REFUND_EXCEEDS_CAPTURE", "Cannot refund more than was captured.", {
-        refundable: cardRefundable,
-      });
-    }
-
-    if (asCredit) {
-      // Money the customer paid in their own funds, not yet refunded.
-      const ownMoneyLeft = Math.max(
-        0,
-        cardCaptured - cardRefunded + Math.max(0, spentPurchased) - creditRefundedPurchased,
-      );
-      const toPurchased = reason === "GOODWILL" ? 0 : Math.min(amount, ownMoneyLeft);
-      await prisma.$transaction(async (tx) => {
-        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: toPurchased, reason, bucket: "PURCHASED" });
-        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: amount - toPurchased, reason, bucket: "GRANTED" });
-      });
-    } else if (payment?.providerRef) {
-      await psp.refund(payment.providerRef, amount, reason);
-      const total = (payment.refundedAmount ?? 0) + amount;
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          refundedAmount: total,
-          status: total >= payment.capturedAmount ? "REFUNDED" : "PARTIALLY_REFUNDED",
-        },
-      });
-    }
-
-    // Reverse the cashback that was paid on the refunded goods. Without this,
-    // order-and-refund is a way to mint credit. Not swallowed: a refund that
-    // leaves its cashback in place is the leak this exists to close.
-    const clawback = await clawbackCashback(orderId, amount);
-
-    return { refunded: amount, asCredit, cashbackReversed: clawback?.reversed ?? 0 };
+    return refundOrder({ orderId, amount, reason, asCredit });
   }));
 
   /** Release a hold we will never capture — no courier found, ops intervention. */
@@ -268,7 +205,7 @@ export default async function paymentRoutes(app: FastifyInstance) {
 
   app.get("/me/payment-methods", { preHandler: app.requireAuth }, async (request) => {
     return prisma.paymentMethod.findMany({
-      where: { userId: request.userId! },
+      where: { userId: request.userId!, removedAt: null },
       // Never return providerRef or mandateRef to a client — they are credentials.
       select: {
         id: true, type: true, brand: true, last4: true,
@@ -304,7 +241,7 @@ export default async function paymentRoutes(app: FastifyInstance) {
     }
 
     const method = await prisma.$transaction(async (tx) => {
-      const isFirst = (await tx.paymentMethod.count({ where: { userId } })) === 0;
+      const isFirst = (await tx.paymentMethod.count({ where: { userId, removedAt: null } })) === 0;
       const shouldDefault = body.isDefault || isFirst;
       if (shouldDefault) {
         await tx.paymentMethod.updateMany({ where: { userId }, data: { isDefault: false } });
@@ -314,6 +251,89 @@ export default async function paymentRoutes(app: FastifyInstance) {
 
     reply.code(201);
     return { id: method.id, type: method.type, last4: method.last4, isDefault: method.isDefault };
+  });
+
+  /** Make this the card future orders use. */
+  app.post("/me/payment-methods/:id/default", { preHandler: app.requireActor("CUSTOMER") }, async (request) => {
+    const { id } = z.object({ id: z.string() }).parse(request.params);
+    const userId = request.userId!;
+    const method = await prisma.paymentMethod.findFirst({ where: { id, userId, removedAt: null } });
+    if (!method) throw notFound("Payment method");
+    await prisma.$transaction([
+      prisma.paymentMethod.updateMany({ where: { userId }, data: { isDefault: false } }),
+      prisma.paymentMethod.update({ where: { id }, data: { isDefault: true } }),
+    ]);
+    return { id, isDefault: true };
+  });
+
+  /**
+   * Remove a saved payment method.
+   *
+   * The token is detached at the PSP and cleared here, so it can never be
+   * charged again; the row stays because past payments refer to it. Anything
+   * that was going to charge this card is moved to another one first — or, if
+   * there is none, told plainly instead of failing quietly later.
+   */
+  app.delete("/me/payment-methods/:id", { preHandler: app.requireActor("CUSTOMER") }, async (request) => {
+    const { id } = z.object({ id: z.string() }).parse(request.params);
+    const userId = request.userId!;
+    const method = await prisma.paymentMethod.findFirst({ where: { id, userId, removedAt: null } });
+    if (!method) throw notFound("Payment method");
+
+    const replacement = await prisma.paymentMethod.findFirst({
+      where: { userId, removedAt: null, id: { not: id }, type: { notIn: ["CASH_ON_DELIVERY", "CREDIT"] } },
+      orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
+    });
+
+    // Plus renews on its own card. Without another card there is nothing to
+    // renew with, and a renewal that fails for that reason is our doing.
+    const subscription = await prisma.subscription.findFirst({
+      where: { userId, methodId: id, status: { in: ["TRIALING", "ACTIVE"] } },
+    });
+    if (subscription && !replacement) {
+      throw conflict(
+        "METHOD_IN_USE_BY_SUBSCRIPTION",
+        "Plus wird über diese Karte abgerechnet. Füge zuerst eine andere Zahlungsart hinzu oder kündige Plus.",
+      );
+    }
+
+    let pausedRecurring = 0;
+    await prisma.$transaction(async (tx) => {
+      await tx.paymentMethod.update({
+        where: { id },
+        data: { removedAt: new Date(), isDefault: false, providerRef: null, mandateRef: null },
+      });
+      if (subscription && replacement) {
+        await tx.subscription.update({ where: { id: subscription.id }, data: { methodId: replacement.id } });
+      }
+      if (method.isDefault && replacement) {
+        await tx.paymentMethod.update({ where: { id: replacement.id }, data: { isDefault: true } });
+      }
+      // Recurring orders charge the default card. With none left they would
+      // fail every week; pausing says so and keeps the schedule for later.
+      if (!replacement) {
+        const paused = await tx.recurringOrder.updateMany({
+          where: { userId, status: "ACTIVE" },
+          data: { status: "PAUSED", nextRunAt: null },
+        });
+        pausedRecurring = paused.count;
+      }
+    });
+
+    if (method.providerRef) {
+      // After our own record is updated: if the PSP call fails, the token is
+      // already unusable from our side, and support can retry the detach.
+      await psp.detachMethod(method.providerRef).catch((err) => {
+        request.log.warn({ err, methodId: id }, "PSP detach failed; method already removed locally");
+      });
+    }
+
+    return {
+      removed: true,
+      newDefaultId: method.isDefault ? replacement?.id ?? null : undefined,
+      subscriptionMovedTo: subscription ? replacement?.id ?? null : undefined,
+      pausedRecurring,
+    };
   });
 }
 
@@ -358,10 +378,15 @@ export async function authoriseOrder(
   }
 
   const method = methodId
-    ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId: userId } })
+    ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId: userId } })
     : await prisma.paymentMethod.findFirst({
-        where: { userId: userId, isDefault: true },
+        where: { removedAt: null, userId: userId, isDefault: true },
       });
+
+  // Nobody is at the door to take cash from a bag left on the doormat.
+  if (method?.type === "CASH_ON_DELIVERY" && order.dropoffOptions.includes("LEAVE_AT_DOOR")) {
+    throw badRequest("DROPOFF_CASH_NEEDS_HANDOVER", dropoffProblemMessage("CASH_NEEDS_HANDOVER"));
+  }
 
   // Cash still matters in Germany — it is a real acquisition lever, not a
   // legacy rail. There is nothing to authorise, so the order proceeds directly.
@@ -436,6 +461,92 @@ export async function authoriseOrder(
     requiresAction: result.requiresAction,
     actionToken: result.actionToken,
   };
+}
+
+/**
+ * Refund part of a delivered order, as credit or back to the card.
+ *
+ * Shared by staff refunds and support cases. The cap check and the refund
+ * itself run under a row lock on the order, so two refunds at the same moment
+ * cannot each see the full amount still refundable.
+ */
+export async function refundOrder(input: {
+  orderId: string;
+  amount: number;
+  reason: "REFUND_GROCERY_ISSUE" | "GOODWILL";
+  asCredit: boolean;
+}) {
+  const { orderId, amount, reason, asCredit } = input;
+
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        include: { payments: true, creditEntries: true },
+      });
+      if (!order) throw notFound("Order");
+
+      const payment = order.payments.find((p) => p.status === "CAPTURED" || p.status === "PARTIALLY_REFUNDED");
+      const cardCaptured = order.payments.reduce((sum, p) => sum + p.capturedAmount, 0);
+      const cardRefunded = order.payments.reduce((sum, p) => sum + p.refundedAmount, 0);
+
+      const net = (r: string, bucket?: string) =>
+        order.creditEntries
+          .filter((e) => e.reason === r && (bucket == null || e.bucket === bucket))
+          .reduce((sum, e) => sum + e.amount, 0);
+      const spentPurchased = -net("SPEND", "PURCHASED") - net("REFUND_CANCELLATION", "PURCHASED");
+      const spentGranted = -net("SPEND", "GRANTED") - net("REFUND_CANCELLATION", "GRANTED");
+      const creditRefundedPurchased = net("REFUND_GROCERY_ISSUE", "PURCHASED") + net("GOODWILL", "PURCHASED");
+      const creditRefundedGranted = net("REFUND_GROCERY_ISSUE", "GRANTED") + net("GOODWILL", "GRANTED");
+
+      const paid = cardCaptured + Math.max(0, spentPurchased) + Math.max(0, spentGranted);
+      const alreadyRefunded = cardRefunded + creditRefundedPurchased + creditRefundedGranted;
+      const refundableTotal = Math.max(0, paid - alreadyRefunded);
+      if (amount > refundableTotal) {
+        throw badRequest("REFUND_EXCEEDS_PAID", "Cannot refund more than the customer paid for this order.", {
+          refundable: refundableTotal,
+        });
+      }
+
+      const cardRefundable = (payment?.capturedAmount ?? 0) - (payment?.refundedAmount ?? 0);
+      if (!asCredit && (!payment?.providerRef || amount > cardRefundable)) {
+        throw badRequest("REFUND_EXCEEDS_CAPTURE", "Cannot refund more than was captured to the card.", {
+          refundable: payment?.providerRef ? cardRefundable : 0,
+        });
+      }
+
+      if (asCredit) {
+        // Money the customer paid in their own funds, not yet refunded.
+        const ownMoneyLeft = Math.max(
+          0,
+          cardCaptured - cardRefunded + Math.max(0, spentPurchased) - creditRefundedPurchased,
+        );
+        const toPurchased = reason === "GOODWILL" ? 0 : Math.min(amount, ownMoneyLeft);
+        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: toPurchased, reason, bucket: "PURCHASED" });
+        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: amount - toPurchased, reason, bucket: "GRANTED" });
+      } else {
+        await psp.refund(payment!.providerRef!, amount, reason);
+        const total = payment!.refundedAmount + amount;
+        await tx.payment.update({
+          where: { id: payment!.id },
+          data: {
+            refundedAmount: total,
+            status: total >= payment!.capturedAmount ? "REFUNDED" : "PARTIALLY_REFUNDED",
+          },
+        });
+      }
+    },
+    // The card path calls the PSP while holding the lock.
+    { timeout: 20_000 },
+  );
+
+  // Reverse the cashback that was paid on the refunded goods. Without this,
+  // order-and-refund is a way to mint credit. Not swallowed: a refund that
+  // leaves its cashback in place is the leak this exists to close.
+  const clawback = await clawbackCashback(orderId, amount);
+
+  return { refunded: amount, asCredit, cashbackReversed: clawback?.reversed ?? 0 };
 }
 
 async function advanceToMerchant(orderId: string, from: OrderStatus) {

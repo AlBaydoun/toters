@@ -211,8 +211,7 @@ test("group order: each pays their own share, the shares sum to the order, deliv
   assert.equal(locked.status, 200, JSON.stringify(locked.body));
   assert.equal((await guest.call("PUT", `/v1/group-orders/${id}/items`, { items: [] })).status, 409, "locked means locked");
 
-  const confirmed = await guest.call("POST", `/v1/group-orders/${id}/confirm`, {});
-  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  await confirmShare(guest, id);
 
   const placed = await host.call("POST", `/v1/group-orders/${id}/place`, {});
   assert.equal(placed.status, 201, JSON.stringify(placed.body));
@@ -245,8 +244,8 @@ test("group order: a guest who never confirms is dropped, and nobody is charged 
     await g.call("PUT", `/v1/group-orders/${id}/items`, { items: [{ productId: store.productId, quantity: 1 }] });
   }
 
-  await host.call("POST", `/v1/group-orders/${id}/lock`, { unpaidPolicy: "DROP_ITEMS" });
-  await keen.call("POST", `/v1/group-orders/${id}/confirm`, {});
+  assert.equal((await host.call("POST", `/v1/group-orders/${id}/lock`, { unpaidPolicy: "DROP_ITEMS" })).status, 200);
+  await confirmShare(keen, id);
 
   // Dropping a third of the basket spreads the delivery fee over fewer people,
   // so the keen guest's share would rise above their hold: refused.
@@ -259,7 +258,7 @@ test("group order: a guest who never confirms is dropped, and nobody is charged 
   await host.call("POST", `/v1/group-orders/${id}/unlock`, {});
   await absent.call("DELETE", `/v1/group-orders/${id}/me`);
   await host.call("POST", `/v1/group-orders/${id}/lock`, {});
-  await keen.call("POST", `/v1/group-orders/${id}/confirm`, {});
+  await confirmShare(keen, id);
   const placed = await host.call("POST", `/v1/group-orders/${id}/place`, {});
   assert.equal(placed.status, 201, JSON.stringify(placed.body));
 
@@ -273,3 +272,13 @@ test("group order: a guest who never confirms is dropped, and nobody is charged 
   const payments = await prisma.payment.findMany({ where: { orderId: order.id } });
   assert.ok(payments.every((p) => p.status === "VOIDED"), JSON.stringify(payments.map((p) => p.status)));
 });
+
+/** Authorise a guest's share, completing SCA if the bank asks for it. */
+async function confirmShare(guest: Awaited<ReturnType<typeof createCustomer>>, groupId: string) {
+  const first = await guest.call("POST", `/v1/group-orders/${groupId}/confirm`, {});
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  if (first.body.requiresAction) {
+    const second = await guest.call("POST", `/v1/group-orders/${groupId}/confirm`, { actionCompleted: true });
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+  }
+}

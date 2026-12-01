@@ -9,6 +9,13 @@ export async function loadSession() {
   return accessToken;
 }
 
+export async function saveSession(access: string, refresh: string, courierId: string) {
+  accessToken = access;
+  await SecureStore.setItemAsync("courierAccessToken", access);
+  await SecureStore.setItemAsync("courierRefreshToken", refresh);
+  await SecureStore.setItemAsync("courierId", courierId);
+}
+
 export async function getCourierId() {
   return SecureStore.getItemAsync("courierId");
 }
@@ -180,6 +187,19 @@ export const api = {
       body: JSON.stringify({ latitude, longitude, accuracy }),
     }),
 
+  login: (email: string, password: string) =>
+    request<{ accessToken: string; refreshToken: string; courier: { id: string; firstName: string } }>(
+      "/auth/courier/login",
+      { method: "POST", body: JSON.stringify({ email, password }) },
+    ),
+
+  /** Public: no account needed to apply. */
+  apply: (body: {
+    firstName: string; lastName: string; email: string; phone: string; citySlug: string;
+    vehicle: "BICYCLE" | "E_BIKE" | "E_SCOOTER" | "CAR" | "ON_FOOT";
+    dateOfBirth: string; hoursPerWeek: number; rightToWork: true;
+  }) => request<{ id: string; message: string }>("/couriers/applications", { method: "POST", body: JSON.stringify(body) }),
+
   job: (orderId: string) => request<CourierJob>(`/courier/orders/${orderId}`),
 
   /** One shop's part of a two-shop order collected. The last one sends the order out. */
@@ -222,6 +242,9 @@ export interface CourierJob {
   /** In collection order: ambient goods first, hot food last. */
   pickups: { merchantId: string; name: string; address: string; ready: boolean; pickedUp: boolean; itemCount: number }[];
   dropoff: {
+    /** This order's instructions, e.g. "Vor der Tür abstellen". */
+    instructions: string[];
+    orderNote: string | null;
     street: string; floor: string | null; entryCode: string | null; note: string | null;
     postalCode: string; city: string;
   };

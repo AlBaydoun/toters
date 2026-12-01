@@ -228,8 +228,8 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
     }
 
     const method = methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId } })
-      : await prisma.paymentMethod.findFirst({ where: { userId, isDefault: true } });
+      ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId } })
+      : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId, isDefault: true } });
     if (!method || !method.providerRef || method.type === "CASH_ON_DELIVERY" || method.type === "CREDIT") {
       throw badRequest("CARD_REQUIRED", "Group shares are paid by card, SEPA or PayPal.");
     }
@@ -283,8 +283,8 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
     await assertOldEnough(hostId, host.id);
 
     const hostMethod = methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId: hostId } })
-      : await prisma.paymentMethod.findFirst({ where: { userId: hostId, isDefault: true } });
+      ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId: hostId } })
+      : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId: hostId, isDefault: true } });
     const hostShare = priced.shares.find((s) => s.participantId === host.id)?.amountDue ?? 0;
     if (hostShare > 0 && (!hostMethod?.providerRef || hostMethod.type === "CASH_ON_DELIVERY")) {
       throw badRequest("CARD_REQUIRED", "Add a card to pay your share.");

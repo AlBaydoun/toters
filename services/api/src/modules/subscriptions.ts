@@ -72,8 +72,8 @@ export default async function subscriptionRoutes(app: FastifyInstance) {
     }
 
     const method = body.methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: body.methodId, userId } })
-      : await prisma.paymentMethod.findFirst({ where: { userId, isDefault: true } });
+      ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: body.methodId, userId } })
+      : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId, isDefault: true } });
     if (!method) throw badRequest("NO_PAYMENT_METHOD", "Add a payment method to subscribe.");
     if (method.type === "CASH_ON_DELIVERY" || method.type === "CREDIT") {
       throw badRequest("UNSUPPORTED_METHOD", "Plus is billed by card, SEPA or PayPal.");
@@ -299,9 +299,9 @@ function confirmation(receivedAt: Date, effectiveAt: Date) {
     message:
       `Deine Kündigung ist am ${receivedAt.toLocaleString("de-DE", { timeZone: "Europe/Berlin" })} eingegangen ` +
       `und wird zum ${effectiveAt.toLocaleDateString("de-DE", { timeZone: "Europe/Berlin" })} wirksam.`,
-    // §312k(4) also requires this confirmation on a durable medium (email).
-    // The subscription.cancelled event carries it; until a sender consumes that
-    // event, the copy must not claim an email was sent.
+    // §312k(4): the same confirmation also goes out by email (durable medium),
+    // sent from the subscription.cancelled event. Customers who signed up by
+    // phone have no address; for them this in-app confirmation is the record.
   };
 }
 
@@ -343,7 +343,7 @@ export async function chargePeriod(subscriptionId: string, at: Date) {
   }
 
   const method = subscription.methodId
-    ? await prisma.paymentMethod.findUnique({ where: { id: subscription.methodId } })
+    ? await prisma.paymentMethod.findFirst({ where: { id: subscription.methodId, removedAt: null } })
     : null;
 
   try {

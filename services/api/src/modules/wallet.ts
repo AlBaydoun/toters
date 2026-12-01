@@ -108,8 +108,8 @@ export default async function walletRoutes(app: FastifyInstance) {
     }
 
     const method = methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId } })
-      : await prisma.paymentMethod.findFirst({ where: { userId, isDefault: true } });
+      ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId } })
+      : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId, isDefault: true } });
 
     if (!method) throw badRequest("NO_PAYMENT_METHOD", "Add a payment method to top up.");
     // You cannot buy balance with balance, and cash on delivery funds an order,
@@ -323,9 +323,9 @@ export default async function walletRoutes(app: FastifyInstance) {
     }
 
     const method = methodId
-      ? await prisma.paymentMethod.findFirst({ where: { id: methodId, userId: request.userId! } })
+      ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId: request.userId! } })
       : await prisma.paymentMethod.findFirst({
-          where: { userId: request.userId!, isDefault: true },
+          where: { removedAt: null, userId: request.userId!, isDefault: true },
         });
     if (!method) throw badRequest("NO_PAYMENT_METHOD", "Add a payment method to tip.");
 
