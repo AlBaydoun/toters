@@ -6,6 +6,9 @@ import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { zoneForPoint } from "../lib/geo.js";
 import { idempotent } from "../lib/idempotency.js";
 import { gate } from "./risk.js";
+import { placementEtaFeatures, predictEta } from "../lib/intelligence.js";
+import { emit } from "../lib/outbox.js";
+import { correlationId } from "../lib/observability.js";
 import { spendWallet } from "./wallet.js";
 import {
   buildQuote,
@@ -57,7 +60,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       throw conflict("ACTIVE_ORDER_EXISTS", "You already have an order in progress.");
     }
 
-    const { quote, cart, address, lines, user } = await priceCart(userId, body);
+    const { quote, cart, address, lines, user, merchant } = await priceCart(userId, body);
 
     // --- LMIV hard gate. Cheaper to lose the order than to take a Bußgeld.
     const incomplete = cart.items.filter(
@@ -122,6 +125,17 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       );
     }
 
+    // The promise and the exact features it came from, frozen together. The
+    // model later trains on these same features, never on a recomputed set.
+    const etaFeatures = await placementEtaFeatures({
+      merchantId: merchant.id,
+      merchantVertical: merchant.type,
+      merchant: { latitude: merchant.latitude, longitude: merchant.longitude },
+      destination: { latitude: address.latitude, longitude: address.longitude },
+      cityId: merchant.cityId,
+    });
+    const etaPrediction = await predictEta(etaFeatures);
+
     const order = await prisma.$transaction(async (tx) => {
       const created = await tx.order.create({
         data: {
@@ -143,6 +157,8 @@ export default async function checkoutRoutes(app: FastifyInstance) {
           grandTotal: quote.grandTotal,
           vatBreakdown: quote.vatBreakdown,
           requiredAge: quote.requiredAge,
+          etaMinutes: etaPrediction.promised,
+          etaFeatures: etaFeatures as never,
           placedAt: new Date(),
           items: {
             create: cart.items.map((item) => ({
@@ -173,6 +189,23 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
       await tx.cart.update({ where: { id: cart.id }, data: { merchantId: null, promoCode: null } });
 
+      await emit(
+        tx,
+        "order.placed",
+        {
+          userId,
+          merchantId: cart.merchantId,
+          zoneId: merchant.zoneId,
+          itemsSubtotal: quote.itemsSubtotal,
+          grandTotal: quote.grandTotal,
+          itemCount: cart.items.length,
+          fulfilmentMode: body.fulfilmentMode,
+          scheduledFor: body.scheduledFor ?? null,
+          promisedEtaMinutes: etaPrediction.promised,
+        },
+        { aggregate: "order", aggregateId: created.id, correlationId: correlationId(), actorType: "CUSTOMER", actorId: userId },
+      );
+
       return created;
     });
 
@@ -189,6 +222,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       reference: order.reference,
       status: order.status,
       grandTotal: order.grandTotal,
+      etaMinutes: etaPrediction.promised,
       // Non-perishable retail keeps the 14-day right; food does not. Either way
       // the notice is mandatory (§312g BGB).
       withdrawalNotice: lines.some((l) => l.vatCategory === "GOODS_STANDARD")

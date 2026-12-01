@@ -3,7 +3,8 @@ import { prisma } from "../lib/prisma.js";
 import { observe, increment } from "../lib/observability.js";
 import { awardOrderRewards } from "./loyalty.js";
 import { awardCashback } from "./cashback.js";
-import type { OrderDeliveredPayload } from "@liefero/shared";
+import { trainEta, recordPrep, predictPrep } from "../lib/intelligence.js";
+import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
 
 /**
  * Event handlers.
@@ -40,43 +41,65 @@ export function registerHandlers(): void {
   });
 
   /**
-   * Feed delivery actuals into the prediction models.
+   * Train the ETA model on what actually happened.
    *
-   * This is the only reason the ETA model is better than a constant: it needs a
-   * record of what we promised against what happened.
+   * Reads the features frozen on the order at checkout rather than rebuilding
+   * them now. At checkout there was no courier and a different demand picture;
+   * training on today's view of that order would teach the model from
+   * information it never has when it makes a promise.
    */
-  on("prediction.record_actuals", ["order.delivered"], async (payload) => {
+  on("prediction.train_eta", ["order.delivered"], async (payload, ctx) => {
     const data = payload as OrderDeliveredPayload;
+    const order = await prisma.order.findUnique({
+      where: { id: ctx.aggregateId },
+      select: { etaFeatures: true, etaMinutes: true },
+    });
+    if (!order?.etaFeatures) return; // Placed before the model existed.
+
+    await trainEta(
+      order.etaFeatures as unknown as etaModel.EtaFeatures,
+      data.actualMinutes,
+      order.etaMinutes,
+    );
 
     if (data.promisedEtaMinutes != null) {
-      // Signed error, so systematic optimism is visible rather than averaging
-      // out against systematic pessimism.
+      // Signed, so systematic optimism is visible rather than averaging out.
       observe("eta.error_minutes", data.actualMinutes - data.promisedEtaMinutes, {
         merchantId: data.merchantId ?? "none",
       });
     }
-    if (data.actualPrepSeconds != null && data.merchantId) {
-      observe("prep.actual_seconds", data.actualPrepSeconds, { merchantId: data.merchantId });
+  });
 
-      // Blend into the merchant's rolling estimate. Weighted towards history so
-      // one slow Saturday does not reset the model.
-      const merchant = await prisma.merchant.findUnique({ where: { id: data.merchantId } });
-      if (merchant) {
-        const blended = Math.round(merchant.avgPrepSeconds * 0.85 + data.actualPrepSeconds * 0.15);
-        await prisma.merchant.update({
-          where: { id: data.merchantId },
-          data: { avgPrepSeconds: Math.max(120, Math.min(5400, blended)) },
-        });
-      }
-    }
-    if (data.actualTravelSeconds != null && data.distanceKm != null && data.distanceKm > 0) {
-      const kmh = data.distanceKm / (data.actualTravelSeconds / 3600);
-      // Filter implausible speeds: a GPS glitch or a courier on a train would
-      // otherwise poison the speed model.
-      if (kmh > 2 && kmh < 60) {
-        observe("courier.speed_kmh", kmh);
-      }
-    }
+  /** Record actual prep time into the hierarchical prep model. */
+  on("prediction.record_prep", ["order.delivered"], async (payload) => {
+    const data = payload as OrderDeliveredPayload;
+    if (!data.merchantId || data.actualPrepSeconds == null || !data.acceptedAt) return;
+
+    const merchant = await prisma.merchant.findUnique({
+      where: { id: data.merchantId },
+      select: { type: true },
+    });
+    if (!merchant) return;
+
+    await recordPrep(data.merchantId, merchant.type, new Date(data.acceptedAt), data.actualPrepSeconds);
+
+    // Keep the merchant's cached all-day figure in step with the model. List
+    // views read this one number per card instead of querying the model a
+    // hundred times per page.
+    const estimate = await predictPrep(data.merchantId, merchant.type, new Date(data.acceptedAt));
+    await prisma.merchant.update({
+      where: { id: data.merchantId },
+      data: { avgPrepSeconds: estimate.medianSeconds },
+    });
+  });
+
+  /** Observed courier speed, feeding the travel-time estimate. */
+  on("prediction.record_speed", ["order.delivered"], async (payload) => {
+    const data = payload as OrderDeliveredPayload;
+    if (data.actualTravelSeconds == null || data.distanceKm == null || data.distanceKm <= 0) return;
+    const kmh = data.distanceKm / (data.actualTravelSeconds / 3600);
+    // A GPS glitch or a courier on a tram would otherwise poison the estimate.
+    if (kmh > 2 && kmh < 60) observe("courier.speed_kmh", kmh);
   });
 
   /** Counters for the operational dashboard. */

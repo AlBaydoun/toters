@@ -31,6 +31,10 @@ import cashbackRoutes from "./modules/cashback.js";
 import walletRoutes from "./modules/wallet.js";
 import opsRoutes from "./modules/ops.js";
 import riskRoutes from "./modules/risk.js";
+import intelligenceRoutes from "./modules/intelligence.js";
+import { runDispatchRound } from "./modules/dispatch.js";
+import { refreshZoneForecast } from "./lib/intelligence.js";
+import { prisma } from "./lib/prisma.js";
 import substitutionRoutes from "./modules/substitutions.js";
 
 declare module "fastify" {
@@ -81,6 +85,48 @@ function startOutboxWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs 
       });
   }, intervalMs);
 
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/**
+ * Dispatch rounds for every live city on a short interval.
+ *
+ * Ten seconds balances two costs: shorter, and rounds see too few orders to
+ * batch; longer, and an order waits visibly for a courier. Like the outbox
+ * worker it never overlaps itself.
+ */
+function startDispatchWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 10_000) {
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    running = true;
+    void (async () => {
+      const cities = await prisma.city.findMany({ where: { isLive: true }, select: { id: true } });
+      for (const city of cities) {
+        await runDispatchRound(city.id).catch((error) =>
+          app.log.error({ err: error, cityId: city.id }, "dispatch round failed"),
+        );
+      }
+    })().finally(() => {
+      running = false;
+    });
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/** Refit every zone's forecast hourly. Cheap: a small grid over six weeks. */
+function startForecastWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 3_600_000) {
+  const run = async () => {
+    const zones = await prisma.deliveryZone.findMany({ where: { isActive: true }, select: { id: true } });
+    for (const zone of zones) {
+      await refreshZoneForecast(zone.id).catch((error) =>
+        app.log.error({ err: error, zoneId: zone.id }, "forecast refresh failed"),
+      );
+    }
+  };
+  const timer = setInterval(() => void run(), intervalMs);
   timer.unref?.();
   return () => clearInterval(timer);
 }
@@ -152,10 +198,15 @@ export async function buildServer() {
   startMetricsFlush();
 
   const stopWorker = startOutboxWorker(app);
+  // Workers are skipped under test so a suite does not start polling a database.
+  const backgroundWorkers = env.NODE_ENV === "test"
+    ? []
+    : [startDispatchWorker(app), startForecastWorker(app)];
 
   // Drain before exit so a deploy does not leave events and metrics stranded.
   app.addHook("onClose", async () => {
     stopWorker();
+    backgroundWorkers.forEach((stop) => stop());
     stopMetricsFlush();
     await deliverBatch(200).catch(() => undefined);
     await flushMetrics().catch(() => undefined);
@@ -178,6 +229,7 @@ export async function buildServer() {
   await app.register(cashbackRoutes, { prefix: "/v1" });
   await app.register(walletRoutes, { prefix: "/v1" });
   await app.register(riskRoutes, { prefix: "/v1" });
+  await app.register(intelligenceRoutes, { prefix: "/v1" });
   await app.register(opsRoutes, { prefix: "/v1" });
   await app.register(substitutionRoutes, { prefix: "/v1" });
   await app.register(gdprRoutes, { prefix: "/v1" });

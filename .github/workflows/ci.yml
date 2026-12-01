@@ -45,3 +45,60 @@ jobs:
 
       - name: Typecheck merchant console
         run: npm run typecheck -w @liefero/merchant
+
+  # The migration and the raw SQL (PostGIS, generate_series, composed Prisma.sql
+  # fragments) cannot be checked by the type checker. Running them against a real
+  # database found a bug the unit tests could not, so they run here on every push.
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: liefero
+          POSTGRES_PASSWORD: liefero
+          POSTGRES_DB: liefero
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U liefero"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://liefero:liefero@localhost:5432/liefero?schema=public
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npm run generate -w @liefero/api
+
+      - name: Build shared
+        run: npm run build -w @liefero/shared
+
+      # Proves the committed migration applies cleanly to an empty database.
+      - name: Apply migrations
+        run: npm run migrate:deploy -w @liefero/api
+
+      # Fails if the schema has drifted from the committed migrations — a schema
+      # edit without a migration would otherwise only surface at deploy time.
+      # Needs its own empty database to replay migrations into.
+      - name: Check schema matches migrations
+        working-directory: services/api
+        env:
+          PGPASSWORD: liefero
+          SHADOW_DATABASE_URL: postgresql://liefero:liefero@localhost:5432/liefero_shadow
+        run: |
+          psql -h localhost -U liefero -d liefero -c "CREATE DATABASE liefero_shadow;"
+          ./scripts/check-migration-drift.sh
+
+      - name: SQL integration tests
+        run: npm run test:integration -w @liefero/api
+

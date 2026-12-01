@@ -13,7 +13,10 @@ generator client {
 datasource db {
   provider   = "postgresql"
   url        = env("DATABASE_URL")
-  extensions = [postgis]
+  // Schema pinned explicitly. Without it Prisma cannot match the installed
+  // extension (PostGIS lands in "public") against this declaration, so every
+  // migration-drift check re-emits CREATE EXTENSION and reports false drift.
+  extensions = [postgis(schema: "public")]
 }
 
 // ============================================================================
@@ -571,6 +574,11 @@ model Order {
   butlerBudget     Int?
 
   etaMinutes       Int?
+  /// The exact features the ETA promise was computed from, frozen at placement.
+  /// Training uses THESE, not features recomputed at delivery: at checkout there
+  /// is no courier yet, and a model trained on information it never has at
+  /// prediction time learns the wrong thing (train/serve skew).
+  etaFeatures      Json?
   placedAt         DateTime?
   acceptedAt       DateTime?
   readyAt          DateTime?
@@ -859,6 +867,14 @@ model Assignment {
   /// Why this courier was chosen. Makes the Platform Work Directive's
   /// algorithmic-transparency duty (Art. 6–11) answerable rather than aspirational.
   reasonCodes String[]
+  /// The courier's full stop sequence if this offer is accepted. Each insertion
+  /// produces a complete plan including the courier's existing stops, so the
+  /// most recently accepted assignment's sequence IS the courier's current route.
+  plannedSequence Json?
+  estimatedPickupAt  DateTime?
+  estimatedDropoffAt DateTime?
+  /// True when this order joined a run that already had orders on it.
+  batched    Boolean          @default(false)
   offeredAt  DateTime         @default(now())
   respondedAt DateTime?
   expiresAt  DateTime
@@ -1382,6 +1398,58 @@ model Referral {
 
   @@index([referrerId, createdAt])
   @@index([status])
+}
+
+// ============================================================================
+// Intelligence: learned models and forecasts
+// ============================================================================
+
+/// Persisted state for an online model (the ETA regression).
+///
+/// `version` is an optimistic-concurrency counter. The outbox worker is the only
+/// writer today, but the moment a second API instance runs its own worker, two
+/// updates could read the same state and the second write would silently erase
+/// the first. Writes are conditional on the version they read.
+model ModelState {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  version   Int      @default(0)
+  state     Json
+  updatedAt DateTime @updatedAt
+}
+
+/// Sufficient statistics for prep-time estimation, in log-seconds.
+///
+/// One row per (scope, bucket): scope is either a merchant id or a vertical
+/// name, and bucket is a time-of-week bucket or "ALL". Counts and sums are
+/// enough to recover mean and variance, so raw observations never need storing.
+model PrepStat {
+  id        String   @id @default(cuid())
+  scopeType String   // MERCHANT | VERTICAL
+  scopeId   String
+  bucket    String
+  n         Int      @default(0)
+  sumLog    Float    @default(0)
+  sumSqLog  Float    @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@unique([scopeType, scopeId, bucket])
+}
+
+/// Hourly demand forecast per zone, refreshed nightly.
+model DemandForecast {
+  id                 String   @id @default(cuid())
+  zoneId             String
+  hourStart          DateTime
+  mean               Float
+  lower80            Float
+  upper80            Float
+  recommendedCouriers Int
+  method             String
+  generatedAt        DateTime @default(now())
+
+  @@unique([zoneId, hourStart])
+  @@index([hourStart])
 }
 
 // ============================================================================

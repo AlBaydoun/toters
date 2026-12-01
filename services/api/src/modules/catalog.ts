@@ -3,7 +3,8 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { merchantsNear, zoneForPoint } from "../lib/geo.js";
 import { notFound } from "../lib/errors.js";
-import { calculateDeliveryFee, formatUnitPrice, haversineKm } from "@liefero/shared";
+import { calculateDeliveryFee, formatUnitPrice, haversineKm, etaModel } from "@liefero/shared";
+import { predictEta, demandRatio } from "../lib/intelligence.js";
 
 /**
  * Discovery is address-first: nothing is browsable until we know where the
@@ -47,9 +48,10 @@ export default async function catalogRoutes(app: FastifyInstance) {
 
     // Demand ratio drives the surge multiplier and is shared by every card in
     // the list, so it is computed once per request rather than per merchant.
-    const demandRatio = await currentDemandRatio(zone.cityId);
+    const ratio = await demandRatio(zone.cityId);
+    const calendar = etaModel.calendarFeatures(new Date());
 
-    const cards = merchants.map((m) => {
+    const cards = await Promise.all(merchants.map(async (m) => {
       const distanceKm = distances.get(m.id) ?? haversineKm(
         { latitude: q.latitude, longitude: q.longitude },
         { latitude: m.latitude, longitude: m.longitude },
@@ -57,7 +59,7 @@ export default async function catalogRoutes(app: FastifyInstance) {
       const fee = calculateDeliveryFee({
         baseFee: m.zone?.baseDeliveryFee ?? zoneRecord?.baseDeliveryFee ?? 349,
         distanceKm,
-        demandRatio,
+        demandRatio: ratio,
         subtotal: 0,
         minimumBasket: m.minimumBasket ?? zoneRecord?.minimumBasket ?? 1000,
         freeDeliveryAbove: m.zone?.freeDeliveryAbove ?? zoneRecord?.freeDeliveryAbove,
@@ -75,16 +77,27 @@ export default async function catalogRoutes(app: FastifyInstance) {
         distanceKm: Math.round(distanceKm * 10) / 10,
         deliveryFee: fee.fee,
         minimumBasket: m.minimumBasket ?? zoneRecord?.minimumBasket ?? 1000,
-        etaMinutes: estimateEta(m.avgPrepSeconds, distanceKm),
+        // Same model and same feature shape as the checkout promise, so the
+        // number on the card and the number at checkout cannot disagree for
+        // reasons other than time passing. avgPrepSeconds is the model's cached
+        // median, refreshed on every delivery.
+        etaMinutes: (await predictEta({
+          prepRemainingMin: m.avgPrepSeconds / 60,
+          travelKm: distanceKm,
+          pickupKm: 0,
+          peak: calendar.peak,
+          weekend: calendar.weekend,
+          demandRatio: Math.min(3, ratio),
+        })).promised,
         isOpen: isOpenNow(m.openingHours),
         // P2B: paid placement must be labelled. Nothing is boosted yet, so this
         // is always false — but the field exists so the client renders it from
         // day one rather than being retrofitted.
         sponsored: false,
       };
-    });
+    }));
 
-    return { serviceable: true, zoneId: zone.id, demandRatio, merchants: cards };
+    return { serviceable: true, zoneId: zone.id, demandRatio: ratio, merchants: cards };
   });
 
   app.get("/merchants/:slug", async (request) => {
@@ -179,24 +192,4 @@ function isOpenNow(hours: { weekday: number; opensAt: string; closesAt: string }
   const weekday = (now.getDay() + 6) % 7;
   const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   return hours.some((h) => h.weekday === weekday && h.opensAt <= hhmm && hhmm < h.closesAt);
-}
-
-function estimateEta(prepSeconds: number, distanceKm: number): number {
-  const travelSeconds = (distanceKm / 16) * 3600;
-  return Math.ceil(((prepSeconds + travelSeconds) * 1.15 + 240) / 60 / 5) * 5;
-}
-
-/**
- * Open orders per available courier. Capped at the surge ceiling downstream;
- * returns 1.0 (no surge) when supply data is missing rather than guessing high.
- */
-async function currentDemandRatio(cityId: string): Promise<number> {
-  const [openOrders, onShift] = await Promise.all([
-    prisma.order.count({
-      where: { status: { in: ["AWAITING_MERCHANT", "PREPARING", "AWAITING_COURIER"] }, merchant: { cityId } },
-    }),
-    prisma.courierShift.count({ where: { endedAt: null, courier: { cityId, status: "ACTIVE" } } }),
-  ]);
-  if (onShift === 0) return 1;
-  return Math.max(1, openOrders / (onShift * 2.5));
 }

@@ -173,10 +173,11 @@ export const api = {
   explainAssignment: (assignmentId: string) =>
     request<AssignmentExplanation>(`/dispatch/assignments/${assignmentId}/explanation`),
 
-  pingLocation: (courierId: string, latitude: number, longitude: number, accuracy?: number) =>
+  // The courier id comes from the token; the server ignores it in the body.
+  pingLocation: (_courierId: string, latitude: number, longitude: number, accuracy?: number) =>
     request<{ ok: boolean }>("/dispatch/location", {
       method: "POST",
-      body: JSON.stringify({ courierId, latitude, longitude, accuracy }),
+      body: JSON.stringify({ latitude, longitude, accuracy }),
     }),
 
   transition: (orderId: string, to: string) =>

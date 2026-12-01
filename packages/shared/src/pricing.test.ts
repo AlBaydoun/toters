@@ -189,9 +189,9 @@ test("customer ETA is padded and rounded up to 5 minutes", () => {
 });
 
 test("haversine roughly matches a known distance", () => {
-  // Leipzig Hbf -> Völkerschlachtdenkmal, ~3.6 km straight line.
+  // Leipzig Hbf -> Völkerschlachtdenkmal, ~4.35 km straight line.
   const d = haversineKm({ latitude: 51.3459, longitude: 12.3810 }, { latitude: 51.3123, longitude: 12.4131 });
-  assert.ok(d > 3 && d < 5, `expected ~3.6km, got ${d}`);
+  assert.ok(d > 4.2 && d < 4.5, `expected ~4.35km, got ${d}`);
 });
 
 test("Grundpreis renders per kg and per litre", () => {
