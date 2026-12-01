@@ -13,7 +13,9 @@ import { correlationId } from "../lib/observability.js";
 import { spendWallet } from "./wallet.js";
 import { InsufficientCreditError } from "../lib/ledger.js";
 import {
+  apportion,
   deliveryTreatmentFor,
+  multiStore,
   subscription as sub,
   buildQuote,
   haversineKm,
@@ -120,7 +122,8 @@ export async function placeOrder(
       throw conflict("ACTIVE_ORDER_EXISTS", "You already have an order in progress.");
     }
 
-    const { quote, cart, address, lines, user, merchant, subscriptionSavings } = await priceCart(userId, body, basket);
+    const { quote, cart, address, lines, user, merchant, subscriptionSavings, storeIds } = await priceCart(userId, body, basket);
+    const isMultiStore = storeIds.length > 1;
 
     // --- LMIV hard gate. Cheaper to lose the order than to take a Bußgeld.
     const incomplete = cart.items.filter(
@@ -220,10 +223,16 @@ export async function placeOrder(
           etaMinutes: etaPrediction.promised,
           etaFeatures: etaFeatures as never,
           subscriptionSavings: subscriptionSavings ?? undefined,
+          multiStore: isMultiStore,
+          // Each store sells its own goods and must invoice for them; Liefero
+          // invoices the delivery (§14 UStG). One combined receipt cannot do.
+          invoiceSplit: isMultiStore ? (invoicesFor(cart.items, storeIds, quote) as never) : undefined,
+          fulfilments: isMultiStore ? { create: storeIds.map((merchantId) => ({ merchantId })) } : undefined,
           placedAt: new Date(),
           items: {
             create: cart.items.map((item) => ({
               productId: item.productId,
+              merchantId: item.product.merchantId,
               nameSnapshot: item.product.name,
               unitPrice: item.product.price,
               quantity: item.quantity,
@@ -311,14 +320,37 @@ export async function priceCart(userId: string, body: CheckoutInput, basket: Bas
     include: { zone: true },
   });
 
+  // A basket may span two nearby stores (one delivery, one pickup each).
+  // Re-checked here, not only when items were added: a store can move, close
+  // or be swapped since, and the rule must hold for the basket being bought.
+  const storeIds = [...new Set(cart.items.map((i) => i.product.merchantId))];
+  const stores = storeIds.length > 1
+    ? await prisma.merchant.findMany({
+        where: { id: { in: storeIds }, status: "ACTIVE" },
+        select: { id: true, type: true, latitude: true, longitude: true },
+      })
+    : [{ id: merchant.id, type: merchant.type, latitude: merchant.latitude, longitude: merchant.longitude }];
+  if (storeIds.length > 1) {
+    const check = multiStore.validateStores(
+      stores.map((m) => ({ merchantId: m.id, type: m.type, latitude: m.latitude, longitude: m.longitude })),
+    );
+    if (stores.length !== storeIds.length || !check.ok) {
+      throw badRequest("MULTI_STORE_INVALID", "These stores can no longer be delivered together.", {
+        reason: check.ok ? "STORE_UNAVAILABLE" : check.reason,
+      });
+    }
+  }
+
   const zone = await zoneForPoint(address.latitude, address.longitude);
   if (!zone) {
     throw badRequest("OUT_OF_ZONE", "We don't deliver to this address yet.");
   }
 
-  const distanceKm = haversineKm(
-    { latitude: merchant.latitude, longitude: merchant.longitude },
-    { latitude: address.latitude, longitude: address.longitude },
+  // The furthest store sets the distance: the courier has to get from there.
+  const distanceKm = Math.max(
+    ...stores.map((m) =>
+      haversineKm({ latitude: m.latitude, longitude: m.longitude }, { latitude: address.latitude, longitude: address.longitude }),
+    ),
   );
 
   const promotion = body.promoCode
@@ -371,10 +403,12 @@ export async function priceCart(userId: string, body: CheckoutInput, basket: Bas
 
   // Marketplace orders: the merchant sells the goods and Liefero the delivery,
   // so the fees are Liefero's own standard-rated supply. See vat.ts.
-  const deliveryTreatment = deliveryTreatmentFor(merchant.type);
+  // Two sellers means the delivery cannot be ancillary to either one's goods:
+  // it is Liefero's own supply, standard-rated. See vat.ts.
+  const deliveryTreatment = stores.length > 1 ? "SEPARATE_SUPPLY" : deliveryTreatmentFor(merchant.type);
 
   const deliveryInput = {
-    baseFee: merchant.zone?.baseDeliveryFee ?? 349,
+    baseFee: multiStore.multiStoreDeliveryFee(merchant.zone?.baseDeliveryFee ?? 349, stores.length),
     distanceKm,
     demandRatio: 1,
     subtotal: 0,
@@ -428,7 +462,11 @@ export async function priceCart(userId: string, body: CheckoutInput, basket: Bas
     };
   }
 
-  return { quote, cart, address, merchant, lines, user, subscriptionSavings, deliveryTreatment, dropped: cart.dropped };
+  return {
+    quote, cart, address, merchant, lines, user, subscriptionSavings, deliveryTreatment,
+    dropped: cart.dropped,
+    storeIds: stores.map((m) => m.id),
+  };
 }
 
 /**
@@ -474,6 +512,30 @@ async function loadBasket(userId: string, basket: Basket) {
   });
 
   return { id: null as string | null, merchantId: basket.merchantId as string | null, items, dropped };
+}
+
+/** Per-seller invoices for a multi-store order; the goods discount shared by each store's goods. */
+function invoicesFor(
+  items: { product: { merchantId: string; price: number; vatCategory: string; depositScheme: string }; quantity: number; options: { option: { priceDelta: number } }[] }[],
+  storeIds: string[],
+  quote: { discountTotal: number; deliveryFee: number; smallBasketSurcharge: number; serviceFee: number },
+) {
+  const goodsOf = (id: string) =>
+    items.filter((i) => i.product.merchantId === id).reduce((s, i) => s + (i.product.price + optionsDelta(i)) * i.quantity, 0);
+  const discounts = apportion(quote.discountTotal, storeIds.map(goodsOf));
+  return multiStore.splitInvoices(
+    storeIds.map((id, k) => {
+      const mine = items.filter((i) => i.product.merchantId === id);
+      return {
+        merchantId: id,
+        lines: mine.map((i) => ({ gross: (i.product.price + optionsDelta(i)) * i.quantity, category: i.product.vatCategory as VatCategory })),
+        depositTotal: mine.reduce((s, i) => s + depositCents(i.product.depositScheme) * i.quantity, 0),
+        discountShare: discounts[k] ?? 0,
+      };
+    }),
+    quote.deliveryFee + quote.smallBasketSurcharge,
+    quote.serviceFee,
+  );
 }
 
 function optionsDelta(item: { options: { option: { priceDelta: number } }[] }): number {

@@ -180,9 +180,16 @@ export default async function subscriptionRoutes(app: FastifyInstance) {
 
   /** §312k confirmation page: what happens if the customer cancels now. */
   app.get("/me/subscription/cancellation", customer, async (request) => {
-    const live = await liveSubscription(request.userId!);
-    if (!live) throw notFound("Subscription");
-    const preview = sub.cancel(live.plan, live.subscription.startedAt, new Date());
+    // By contract, not by benefits. A subscriber whose renewal failed has no
+    // benefits but still has a contract, and §312k requires the way out to be
+    // reachable for as long as the contract exists.
+    const contract = await prisma.subscription.findFirst({
+      where: { userId: request.userId!, status: { in: ["TRIALING", "ACTIVE", "CANCELLING"] } },
+      orderBy: { startedAt: "desc" },
+    });
+    const plan = contract ? planFor(contract) : null;
+    if (!contract || !plan) throw notFound("Subscription");
+    const preview = sub.cancel(plan, contract.startedAt, new Date());
     return {
       effectiveAt: preview.effectiveAt,
       duringTrial: preview.duringTrial,
@@ -291,8 +298,10 @@ function confirmation(receivedAt: Date, effectiveAt: Date) {
     effectiveAt,
     message:
       `Deine Kündigung ist am ${receivedAt.toLocaleString("de-DE", { timeZone: "Europe/Berlin" })} eingegangen ` +
-      `und wird zum ${effectiveAt.toLocaleDateString("de-DE", { timeZone: "Europe/Berlin" })} wirksam. ` +
-      "Du bekommst diese Bestätigung auch per E-Mail.",
+      `und wird zum ${effectiveAt.toLocaleDateString("de-DE", { timeZone: "Europe/Berlin" })} wirksam.`,
+    // §312k(4) also requires this confirmation on a durable medium (email).
+    // The subscription.cancelled event carries it; until a sender consumes that
+    // event, the copy must not claim an email was sent.
   };
 }
 

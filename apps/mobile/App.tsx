@@ -13,6 +13,10 @@ import { ReviewScreen } from "./src/screens/ReviewScreen";
 import { BonusScreen } from "./src/screens/BonusScreen";
 import { WalletScreen } from "./src/screens/WalletScreen";
 import { TipScreen } from "./src/screens/TipScreen";
+import { PlusScreen } from "./src/screens/PlusScreen";
+import { ReferralScreen } from "./src/screens/ReferralScreen";
+import { RecurringScreen } from "./src/screens/RecurringScreen";
+import { GroupOrderScreen } from "./src/screens/GroupOrderScreen";
 
 import type { RootStackParamList } from "./src/lib/navigation";
 
@@ -47,6 +51,10 @@ export default function App() {
         <Stack.Screen name="Bonus" component={BonusScreen} options={{ title: "Bonus" }} />
         <Stack.Screen name="Wallet" component={WalletScreen} options={{ title: "Guthaben" }} />
         <Stack.Screen name="Tip" component={TipScreen} options={{ title: "Trinkgeld" }} />
+        <Stack.Screen name="Plus" component={PlusScreen} options={{ title: "Liefero Plus" }} />
+        <Stack.Screen name="Referral" component={ReferralScreen} options={{ title: "Freunde einladen" }} />
+        <Stack.Screen name="Recurring" component={RecurringScreen} options={{ title: "Daueraufträge" }} />
+        <Stack.Screen name="GroupOrder" component={GroupOrderScreen} options={{ title: "Gruppenbestellung" }} />
       </Stack.Navigator>
     </NavigationContainer>
   );

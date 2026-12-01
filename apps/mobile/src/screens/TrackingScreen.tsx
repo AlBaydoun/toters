@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { View, Text, Pressable, ActivityIndicator, StyleSheet, Alert, ScrollView } from "react-native";
-import { t } from "@liefero/shared";
+import { t, formatEur } from "@liefero/shared";
 import { theme } from "../lib/theme";
-import { api, type Tracking } from "../lib/api";
+import { type CancelResult, api, type Tracking } from "../lib/api";
 import { DeliveryMap } from "../components/DeliveryMap";
 import { CourierBadge } from "../components/CourierBadge";
 import type { ScreenProps } from "../lib/navigation";
@@ -49,12 +49,7 @@ export function TrackingScreen({ route, navigation }: ScreenProps<"Tracking">) {
           style: "destructive",
           onPress: async () => {
             const result = await api.cancelOrder(orderId);
-            Alert.alert(
-              "Storniert",
-              result.refundedAsCredit > 0
-                ? `${(result.refundedAsCredit / 100).toFixed(2)} € wurden deinem Guthaben gutgeschrieben.`
-                : "Deine Bestellung wurde storniert.",
-            );
+            Alert.alert("Storniert", cancellationMessage(result));
           },
         },
       ],
@@ -209,3 +204,17 @@ const styles = StyleSheet.create({
   cancelButton: { marginTop: theme.spacing(3), alignItems: "center", paddingVertical: theme.spacing(2) },
   cancelText: { ...theme.type.body, color: theme.colors.danger },
 });
+
+/** Say where the money went — the card hold and the wallet are different places. */
+function cancellationMessage(result: CancelResult): string {
+  const parts: string[] = [];
+  if (result.settlementPending) {
+    return "Deine Bestellung wurde storniert. Die Erstattung wird gerade bearbeitet.";
+  }
+  if (result.charged > 0) parts.push(`Berechnet werden ${formatEur(result.charged)}.`);
+  if (result.cardHoldReleased) parts.push("Die Reservierung auf deiner Karte wird freigegeben.");
+  if (result.creditRestored && result.creditRestored > 0) {
+    parts.push(`${formatEur(result.creditRestored)} Guthaben sind wieder in deinem Konto.`);
+  }
+  return parts.length > 0 ? parts.join(" ") : "Deine Bestellung wurde storniert.";
+}

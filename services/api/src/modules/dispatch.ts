@@ -8,6 +8,7 @@ import { predictPrep } from "../lib/intelligence.js";
 import {
   planDispatch, estimatedTravelSeconds, DEFAULT_INSERTION_OPTIONS,
   type DispatchCourier, type DispatchOrder, type Stop, type CourierRoute,
+  multiStore,
 } from "@liefero/shared";
 
 /**
@@ -33,6 +34,9 @@ const dispatchOptions = {
   fairnessSecondsPerEuro: 20,
   maxAcceptableCostSeconds: 30 * 60,
 };
+
+/** Stores whose goods are hot and collected last. Mirrors multiStore.pickupSequence. */
+const HOT_TYPES = new Set(["RESTAURANT", "CAFE"]);
 
 export default async function dispatchRoutes(app: FastifyInstance) {
   /**
@@ -162,7 +166,7 @@ export async function runDispatchRound(cityId: string) {
         // An order with a live offer is already being decided on.
         assignments: { none: { status: { in: ["OFFERED", "ACCEPTED"] } } },
       },
-      include: { merchant: true, address: true },
+      include: { merchant: true, address: true, fulfilments: { include: { merchant: true } } },
       take: 200,
     }),
     prisma.courierShift.findMany({
@@ -184,11 +188,37 @@ export async function runDispatchRound(cityId: string) {
         const estimate = await predictPrep(o.merchant.id, o.merchant.type, o.acceptedAt ?? now);
         readyAt = (o.acceptedAt ?? now).getTime() + estimate.p80Seconds * 1000;
       }
+      // A multi-store basket is one order with a pickup per store and one
+      // drop-off. Ambient goods are collected first and hot food last, and the
+      // insertion's ride-time limit then protects the hot part.
+      const pickups = o.multiStore
+        ? await Promise.all(
+            o.fulfilments.map(async (f) => {
+              let partReady = f.readyAt?.getTime();
+              if (partReady == null) {
+                const estimate = await predictPrep(f.merchant.id, f.merchant.type, f.acceptedAt ?? now);
+                partReady = (f.acceptedAt ?? now).getTime() + estimate.p80Seconds * 1000;
+              }
+              return {
+                merchantId: f.merchant.id, type: f.merchant.type,
+                latitude: f.merchant.latitude, longitude: f.merchant.longitude, readyAt: partReady,
+              };
+            }),
+          ).then((stores) =>
+            multiStore.pickupSequence(stores).map((store) => ({
+              key: store.merchantId,
+              location: { latitude: store.latitude, longitude: store.longitude },
+              readyAt: store.readyAt,
+              ambient: !HOT_TYPES.has(store.type),
+            })),
+          )
+        : undefined;
       return {
         orderId: o.id,
         pickup: { latitude: o.merchant!.latitude, longitude: o.merchant!.longitude },
+        pickups,
         dropoff: { latitude: o.address.latitude, longitude: o.address.longitude },
-        readyAt: readyAt ?? nowMs,
+        readyAt: pickups ? Math.max(...pickups.map((p) => p.readyAt)) : readyAt ?? nowMs,
         requiresAgeCheck: o.requiredAge != null,
       };
     }),
@@ -310,7 +340,7 @@ async function currentRoute(
 
   const active = await prisma.order.findMany({
     where: { courierId, status: { in: ["PREPARING", "AWAITING_COURIER", "OUT_FOR_DELIVERY"] } },
-    select: { id: true, pickedUpAt: true },
+    select: { id: true, pickedUpAt: true, fulfilments: { select: { merchantId: true, pickedUpAt: true } } },
   });
   if (active.length === 0) return { position, now: nowMs, stops: [], orders: [] };
 
@@ -321,6 +351,11 @@ async function currentRoute(
     const order = byId.get(stop.orderId);
     if (!order) return false; // delivered or reassigned
     if (stop.kind === "PICKUP" && order.pickedUpAt) return false; // already collected
+    // One store of a multi-store basket already collected.
+    if (stop.kind === "PICKUP" && stop.pickupKey) {
+      const part = order.fulfilments.find((f) => f.merchantId === stop.pickupKey);
+      if (part?.pickedUpAt) return false;
+    }
     return true;
   });
 
@@ -334,7 +369,21 @@ async function currentRoute(
       include: { merchant: true, address: true },
     });
     if (!full) continue;
-    if (!order.pickedUpAt && full.merchant) {
+    const parts = order.fulfilments.filter((f) => !f.pickedUpAt);
+    if (!order.pickedUpAt && parts.length > 0) {
+      for (const part of parts) {
+        const store = await prisma.merchant.findUnique({ where: { id: part.merchantId } });
+        if (!store) continue;
+        stops.push({
+          orderId: order.id,
+          kind: "PICKUP",
+          pickupKey: part.merchantId,
+          ambient: !HOT_TYPES.has(store.type),
+          location: { latitude: store.latitude, longitude: store.longitude },
+          readyAt: full.readyAt?.getTime() ?? nowMs,
+        });
+      }
+    } else if (!order.pickedUpAt && full.merchant) {
       stops.push({
         orderId: order.id,
         kind: "PICKUP",

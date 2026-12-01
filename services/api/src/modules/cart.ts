@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, notFound } from "../lib/errors.js";
+import { multiStore } from "@liefero/shared";
 
 export default async function cartRoutes(app: FastifyInstance) {
   app.get("/cart", { preHandler: app.requireAuth }, async (request) => {
@@ -16,6 +17,11 @@ export default async function cartRoutes(app: FastifyInstance) {
         quantity: z.number().int().min(1).max(50).default(1),
         optionIds: z.array(z.string()).default([]),
         note: z.string().max(500).optional(),
+        /**
+         * Add a second store to the same delivery. Explicit, because it costs
+         * an extra pickup fee and the customer should choose that knowingly.
+         */
+        addToSameDelivery: z.boolean().default(false),
       })
       .parse(request.body);
 
@@ -26,13 +32,34 @@ export default async function cartRoutes(app: FastifyInstance) {
     });
     if (!product || !product.isAvailable) throw notFound("Product");
 
-    // A cart holds one merchant: mixing stores would make dispatch, prep time
-    // and the delivery fee meaningless. Switching stores clears the cart, which
-    // the client warns about first.
+    // One store per delivery by default. A second store is allowed only on
+    // request and only when it is close to the first: every extra pickup is
+    // time the first shop's food spends in the bag.
     if (cart.merchantId && cart.merchantId !== product.merchantId) {
-      throw badRequest("MERCHANT_MISMATCH", "Your cart contains items from another store.", {
-        currentMerchantId: cart.merchantId,
+      const inCart = await prisma.cartItem.findMany({
+        where: { cartId: cart.id },
+        select: { product: { select: { merchantId: true } } },
       });
+      const current = new Set(inCart.map((i) => i.product.merchantId));
+      if (!current.has(product.merchantId)) {
+        const ids = [...current, product.merchantId];
+        const stores = await prisma.merchant.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, type: true, latitude: true, longitude: true },
+        });
+        const check = multiStore.validateStores(
+          stores.map((m) => ({ merchantId: m.id, type: m.type, latitude: m.latitude, longitude: m.longitude })),
+        );
+        if (!body.addToSameDelivery || !check.ok) {
+          throw badRequest("MERCHANT_MISMATCH", "Your cart contains items from another store.", {
+            currentMerchantId: cart.merchantId,
+            // Tells the client whether to offer "add to the same delivery".
+            multiStoreEligible: check.ok,
+            multiStoreFee: check.ok ? multiStore.EXTRA_PICKUP_FEE : null,
+            reason: check.ok ? null : check.reason,
+          });
+        }
+      }
     }
 
     // Enforce the merchant's own option rules rather than trusting the client.
@@ -110,6 +137,7 @@ async function serialiseCart(cartId: string) {
     return {
       id: item.id,
       productId: item.productId,
+      merchantId: item.product.merchantId,
       name: item.product.name,
       imageUrl: item.product.imageUrl,
       unitPrice: item.product.price + delta,
@@ -125,6 +153,7 @@ async function serialiseCart(cartId: string) {
   return {
     id: cart.id,
     merchantId: cart.merchantId,
+    merchantIds: [...new Set(cart.items.map((i) => i.product.merchantId))],
     items,
     subtotal: items.reduce((s, i) => s + i.lineTotal, 0),
     requiredAge: items.reduce<number | null>(

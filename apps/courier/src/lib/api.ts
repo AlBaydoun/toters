@@ -180,6 +180,15 @@ export const api = {
       body: JSON.stringify({ latitude, longitude, accuracy }),
     }),
 
+  job: (orderId: string) => request<CourierJob>(`/courier/orders/${orderId}`),
+
+  /** One shop's part of a two-shop order collected. The last one sends the order out. */
+  pickedUpAt: (orderId: string, merchantId: string) =>
+    request<{ status: string; remainingPickups: number }>(`/orders/${orderId}/pickups/${merchantId}`, {
+      method: "POST",
+      body: "{}",
+    }),
+
   transition: (orderId: string, to: string) =>
     request<{ status: string; settlement?: unknown }>(`/orders/${orderId}/transition`, {
       method: "POST",
@@ -202,3 +211,18 @@ export const api = {
       body: JSON.stringify({ verified, documentType }),
     }),
 };
+
+export interface CourierJob {
+  id: string;
+  reference: string;
+  status: string;
+  multiStore: boolean;
+  requiredAge: number | null;
+  ageVerified: boolean;
+  /** In collection order: ambient goods first, hot food last. */
+  pickups: { merchantId: string; name: string; address: string; ready: boolean; pickedUp: boolean; itemCount: number }[];
+  dropoff: {
+    street: string; floor: string | null; entryCode: string | null; note: string | null;
+    postalCode: string; city: string;
+  };
+}

@@ -32,7 +32,34 @@ export async function createStore(suffix: string, price = 1200) {
   const product = await prisma.product.create({
     data: { merchantId: merchant.id, name: "Linsensuppe", price, vatCategory: "FOOD_REDUCED", allergenDataComplete: true },
   });
-  return { merchantId: merchant.id, productId: product.id, price };
+  return { merchantId: merchant.id, productId: product.id, price, cityId: city.id, zoneId: zone.id };
+}
+
+/** Another store in the same zone, `eastKm` east of the first. */
+export async function createNeighbour(
+  base: { cityId: string; zoneId: string },
+  suffix: string,
+  eastKm: number,
+  type: "RESTAURANT" | "GROCERY" = "GROCERY",
+) {
+  const tag = `${suffix}-${Math.round(eastKm * 1000)}`;
+  // At Leipzig's latitude a degree of longitude is about 69.6 km.
+  const merchant = await prisma.merchant.create({
+    data: {
+      slug: `nachbar-${tag}`, name: `Nachbar ${tag}`, type, status: "ACTIVE",
+      cityId: base.cityId, zoneId: base.zoneId, street: "Grimmaische Straße", houseNumber: "1",
+      postalCode: "04109", addressCity: "Leipzig", latitude: 51.3305, longitude: 12.3747 + eastKm / 69.6,
+      legalName: "Nachbar GmbH", legalAddress: "Leipzig", registrationNo: "HRB 2", vatId: "DE000000001",
+      contactEmail: `nachbar-${tag}@example.invalid`, contactPhone: "+49341000001",
+    },
+  });
+  const product = await prisma.product.create({
+    data: { merchantId: merchant.id, name: "Hafermilch", price: 249, vatCategory: "FOOD_REDUCED", allergenDataComplete: true },
+  });
+  const staff = await prisma.merchantStaff.create({
+    data: { merchantId: merchant.id, email: `staff-${tag}@example.invalid`, passwordHash: "x", role: "OWNER" },
+  });
+  return { merchantId: merchant.id, productId: product.id, staffId: staff.id };
 }
 
 let seq = 0;

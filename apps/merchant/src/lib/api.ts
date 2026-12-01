@@ -44,6 +44,10 @@ export interface QueueOrder {
   id: string;
   reference: string;
   status: string;
+  /** Part of a basket from two shops: this shop sees and progresses only its own part. */
+  multiStore: boolean;
+  /** This shop's part (PENDING, ACCEPTED, READY); null for a single-shop order. */
+  fulfilmentStatus: string | null;
   placedAt: string | null;
   scheduledFor: string | null;
   fulfilmentMode: string;

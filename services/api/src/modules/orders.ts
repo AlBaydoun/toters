@@ -11,6 +11,7 @@ import {
   isActive,
   type ActorType,
   type OrderStatus,
+  multiStore,
 } from "@liefero/shared";
 import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
@@ -217,6 +218,107 @@ export default async function orderRoutes(app: FastifyInstance) {
   });
 
   /**
+   * The courier's view of one job: what to collect where, and what the
+   * handover requires. Only what the job needs — the courier gets the
+   * customer's address, not their name or order history.
+   */
+  app.get("/courier/orders/:id", { preHandler: app.requireActor("COURIER") }, async (request) => {
+    const { id } = z.object({ id: z.string() }).parse(request.params);
+    await assertOrderActor(request, id);
+    const order = await prisma.order.findUniqueOrThrow({
+      where: { id },
+      include: {
+        merchant: { select: { id: true, name: true, street: true, houseNumber: true, latitude: true, longitude: true } },
+        fulfilments: {
+          include: { merchant: { select: { id: true, name: true, street: true, houseNumber: true, type: true, latitude: true, longitude: true } } },
+        },
+        address: true,
+        items: { select: { merchantId: true, nameSnapshot: true, quantity: true } },
+      },
+    });
+
+    const stores = order.multiStore
+      ? multiStore
+          .pickupSequence(
+            order.fulfilments.map((f) => ({
+              merchantId: f.merchant.id, type: f.merchant.type, latitude: f.merchant.latitude,
+              longitude: f.merchant.longitude, readyAt: f.readyAt?.getTime() ?? Number.MAX_SAFE_INTEGER, f,
+            })),
+          )
+          .map(({ f }) => ({
+            merchantId: f.merchant.id,
+            name: f.merchant.name,
+            address: `${f.merchant.street} ${f.merchant.houseNumber}`,
+            ready: f.status === "READY",
+            pickedUp: f.pickedUpAt != null,
+            itemCount: order.items.filter((i) => i.merchantId === f.merchant.id).reduce((s, i) => s + i.quantity, 0),
+          }))
+      : order.merchant
+        ? [{
+            merchantId: order.merchant.id,
+            name: order.merchant.name,
+            address: `${order.merchant.street} ${order.merchant.houseNumber}`,
+            ready: order.readyAt != null,
+            pickedUp: order.pickedUpAt != null,
+            itemCount: order.items.reduce((s, i) => s + i.quantity, 0),
+          }]
+        : [];
+
+    return {
+      id: order.id,
+      reference: order.reference,
+      status: order.status,
+      multiStore: order.multiStore,
+      requiredAge: order.requiredAge,
+      ageVerified: order.ageVerifiedAt != null,
+      // Hot food is collected last, so it travels least.
+      pickups: stores,
+      dropoff: {
+        street: `${order.address.street} ${order.address.houseNumber}`,
+        floor: order.address.floor,
+        entryCode: order.address.entryCode,
+        note: order.address.deliveryNote,
+        postalCode: order.address.postalCode,
+        city: order.address.city,
+      },
+    };
+  });
+
+  /**
+   * The courier collected one store's part of a multi-store order. When the
+   * last part is in the bag the order is out for delivery.
+   */
+  app.post("/orders/:id/pickups/:merchantId", { preHandler: app.requireActor("COURIER") }, async (request) => {
+    const { id, merchantId } = z.object({ id: z.string(), merchantId: z.string() }).parse(request.params);
+    await assertOrderActor(request, id);
+
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${id} FOR UPDATE`;
+      const order = await tx.order.findUniqueOrThrow({ where: { id }, include: { fulfilments: true } });
+      if (!order.multiStore) throw badRequest("NOT_MULTI_STORE", "Use the normal pickup for this order.");
+      if (order.status !== "AWAITING_COURIER") {
+        throw badRequest("INVALID_TRANSITION", `Order is ${order.status}; every store must be ready first.`);
+      }
+      const part = order.fulfilments.find((f) => f.merchantId === merchantId);
+      if (!part) throw notFound("Store part");
+
+      const now = new Date();
+      if (!part.pickedUpAt) {
+        await tx.orderFulfilment.update({ where: { id: part.id }, data: { pickedUpAt: now } });
+      }
+      const remaining = order.fulfilments.filter((f) => f.id !== part.id && !f.pickedUpAt).length;
+      if (remaining > 0) return { status: order.status, remainingPickups: remaining };
+
+      assertTransition(order.status as OrderStatus, "OUT_FOR_DELIVERY", "COURIER");
+      await tx.order.update({ where: { id }, data: { status: "OUT_FOR_DELIVERY", pickedUpAt: now } });
+      await tx.orderEvent.create({
+        data: { orderId: id, status: "OUT_FOR_DELIVERY", actorType: "COURIER", actorId: request.userId ?? null },
+      });
+      return { status: "OUT_FOR_DELIVERY", remainingPickups: 0 };
+    });
+  });
+
+  /**
    * Merchant and courier both drive the order forward through this one endpoint.
    *
    * The actor comes from the token and the order is checked for ownership. An
@@ -239,6 +341,14 @@ export default async function orderRoutes(app: FastifyInstance) {
     const actorType = request.actorType as ActorType;
     // Throws on both an illegal transition and a wrong actor.
     assertTransition(order.status as OrderStatus, to, actorType);
+
+    // A multi-store order's kitchen steps belong to each store's own part, and
+    // it leaves for delivery when the courier has collected every part — see
+    // the pickups route. Skipping either here would send a courier off with
+    // half the order.
+    if (order.multiStore && (to === "PREPARING" || to === "AWAITING_COURIER" || to === "OUT_FOR_DELIVERY")) {
+      throw badRequest("MULTI_STORE_STEP", "Multi-store orders advance per store.");
+    }
 
     // An age-restricted order cannot be completed without a recorded ID check.
     if (to === "DELIVERED" && order.requiredAge != null && !order.ageVerifiedAt) {

@@ -1621,6 +1621,9 @@ model OrderFulfilment {
   status     String    @default("PENDING")
   acceptedAt DateTime?
   readyAt    DateTime?
+  /// When the courier collected this store's part. The order goes out for
+  /// delivery only once every store's part is in the bag.
+  pickedUpAt DateTime?
   createdAt  DateTime  @default(now())
 
   @@unique([orderId, merchantId])

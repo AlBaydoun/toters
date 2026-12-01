@@ -1,6 +1,6 @@
-import React, { useState } from "react";
-import { View, Text, Pressable, StyleSheet, Alert, ScrollView } from "react-native";
-import { api, ApiError } from "../lib/api";
+import React, { useCallback, useEffect, useState } from "react";
+import { View, Text, Pressable, StyleSheet, Alert, ScrollView, ActivityIndicator } from "react-native";
+import { api, ApiError, type CourierJob } from "../lib/api";
 import type { ScreenProps } from "../lib/navigation";
 
 const theme = {
@@ -18,20 +18,25 @@ const theme = {
  */
 export function DeliveryScreen({ route, navigation }: ScreenProps<"Delivery">) {
   const { orderId } = route.params;
-  const [status, setStatus] = useState("AWAITING_COURIER");
-  const [requiredAge] = useState<number | null>(null);
-  const [ageVerified, setAgeVerified] = useState(false);
+  const [job, setJob] = useState<CourierJob | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function advance(to: string) {
+  // Loaded from the server rather than assumed. This screen used to start
+  // from a hard-coded status with no age requirement, so the ID-check banner
+  // could never appear and the courier learned about it only at the door.
+  const load = useCallback(async () => setJob(await api.job(orderId)), [orderId]);
+  useEffect(() => {
+    const unsubscribe = navigation.addListener("focus", () => void load().catch(() => undefined));
+    void load().catch(() => undefined);
+    return unsubscribe;
+  }, [load, navigation]);
+
+  async function run(fn: () => Promise<unknown>, after?: () => void) {
     setBusy(true);
     try {
-      const result = await api.transition(orderId, to);
-      setStatus(result.status);
-      if (to === "DELIVERED") {
-        Alert.alert("Geliefert", "Gut gemacht.");
-        navigation.replace("Shift");
-      }
+      await fn();
+      await load();
+      after?.();
     } catch (e) {
       Alert.alert("Nicht möglich", e instanceof ApiError ? e.message : "Unbekannter Fehler");
     } finally {
@@ -40,45 +45,86 @@ export function DeliveryScreen({ route, navigation }: ScreenProps<"Delivery">) {
   }
 
   function completeDelivery() {
-    if (requiredAge != null && !ageVerified) {
-      navigation.navigate("AgeCheck", { orderId, requiredAge });
+    if (!job) return;
+    if (job.requiredAge != null && !job.ageVerified) {
+      navigation.navigate("AgeCheck", { orderId, requiredAge: job.requiredAge });
       return;
     }
-    void advance("DELIVERED");
+    void run(() => api.transition(orderId, "DELIVERED"), () => {
+      Alert.alert("Geliefert", "Gut gemacht.");
+      navigation.replace("Shift");
+    });
   }
+
+  if (!job) {
+    return (
+      <View style={[styles.container, styles.content]}>
+        <ActivityIndicator color={theme.accent} />
+      </View>
+    );
+  }
+
+  const collecting = job.status === "AWAITING_COURIER" || job.status === "PREPARING";
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.heading}>Aktuelle Lieferung</Text>
-      <Text style={styles.status}>{status}</Text>
+      <Text style={styles.status}>{job.reference} · {statusLabel(job.status)}</Text>
 
-      {requiredAge != null ? (
+      {job.requiredAge != null ? (
         <Pressable
-          style={[styles.ageBanner, ageVerified && styles.ageBannerDone]}
-          onPress={() => navigation.navigate("AgeCheck", { orderId, requiredAge })}
+          style={[styles.ageBanner, job.ageVerified && styles.ageBannerDone]}
+          onPress={() => navigation.navigate("AgeCheck", { orderId, requiredAge: job.requiredAge! })}
         >
           <Text style={styles.ageText}>
-            {ageVerified
-              ? "Altersnachweis erfasst"
-              : `Ausweiskontrolle erforderlich — ab ${requiredAge}`}
+            {job.ageVerified ? "Altersnachweis erfasst" : `Ausweiskontrolle erforderlich — ab ${job.requiredAge}`}
           </Text>
         </Pressable>
       ) : null}
 
-      <Pressable
-        style={styles.chatButton}
-        onPress={() => navigation.navigate("Chat", { orderId })}
-      >
-        <Text style={styles.chatText}>Mit dem Kunden chatten</Text>
-      </Pressable>
+      {collecting
+        ? job.pickups.map((p, i) => (
+            <View key={p.merchantId} style={styles.stop}>
+              <Text style={styles.stopTitle}>
+                {job.multiStore ? `Abholung ${i + 1} von ${job.pickups.length}: ` : "Abholung: "}{p.name}
+              </Text>
+              <Text style={styles.status}>{p.address} · {p.itemCount} Artikel</Text>
+              {p.pickedUp ? (
+                <Text style={styles.done}>Abgeholt</Text>
+              ) : job.multiStore ? (
+                <Pressable
+                  style={[styles.button, !p.ready && styles.buttonDisabled]}
+                  disabled={busy || !p.ready || job.status !== "AWAITING_COURIER"}
+                  onPress={() => run(() => api.pickedUpAt(orderId, p.merchantId))}
+                >
+                  <Text style={styles.buttonText}>{p.ready ? "Hier abgeholt" : "Wird noch vorbereitet"}</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ))
+        : null}
 
-      {status === "AWAITING_COURIER" ? (
-        <Pressable style={styles.button} onPress={() => advance("OUT_FOR_DELIVERY")} disabled={busy}>
+      {collecting && !job.multiStore && job.status === "AWAITING_COURIER" ? (
+        <Pressable style={styles.button} onPress={() => run(() => api.transition(orderId, "OUT_FOR_DELIVERY"))} disabled={busy}>
           <Text style={styles.buttonText}>Abgeholt — losfahren</Text>
         </Pressable>
       ) : null}
 
-      {status === "OUT_FOR_DELIVERY" ? (
+      <View style={styles.stop}>
+        <Text style={styles.stopTitle}>Übergabe: {job.dropoff.street}</Text>
+        <Text style={styles.status}>
+          {[job.dropoff.floor && `Etage ${job.dropoff.floor}`, job.dropoff.entryCode && `Code ${job.dropoff.entryCode}`]
+            .filter(Boolean)
+            .join(" · ") || `${job.dropoff.postalCode} ${job.dropoff.city}`}
+        </Text>
+        {job.dropoff.note ? <Text style={styles.status}>Hinweis: {job.dropoff.note}</Text> : null}
+      </View>
+
+      <Pressable style={styles.chatButton} onPress={() => navigation.navigate("Chat", { orderId })}>
+        <Text style={styles.chatText}>Mit dem Kunden chatten</Text>
+      </Pressable>
+
+      {job.status === "OUT_FOR_DELIVERY" ? (
         <Pressable style={styles.button} onPress={completeDelivery} disabled={busy}>
           <Text style={styles.buttonText}>Übergeben</Text>
         </Pressable>
@@ -90,6 +136,16 @@ export function DeliveryScreen({ route, navigation }: ScreenProps<"Delivery">) {
       </Text>
     </ScrollView>
   );
+}
+
+function statusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    PREPARING: "Wird vorbereitet",
+    AWAITING_COURIER: "Bereit zur Abholung",
+    OUT_FOR_DELIVERY: "Unterwegs",
+    DELIVERED: "Geliefert",
+  };
+  return labels[status] ?? status;
 }
 
 const styles = StyleSheet.create({
@@ -105,4 +161,8 @@ const styles = StyleSheet.create({
   hint: { color: theme.muted, fontSize: 12, lineHeight: 18 },
   chatButton: { backgroundColor: theme.surface, borderRadius: 12, paddingVertical: 16, alignItems: "center" },
   chatText: { color: theme.text, fontSize: 16, fontWeight: "600" },
+  stop: { backgroundColor: theme.surface, borderRadius: 12, padding: 16, gap: 8 },
+  stopTitle: { color: theme.text, fontSize: 16, fontWeight: "700" },
+  done: { color: theme.accent, fontSize: 14, fontWeight: "600" },
+  buttonDisabled: { opacity: 0.5 },
 });

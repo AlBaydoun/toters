@@ -57,11 +57,19 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 32 tests
-npm run typecheck                  # API + both apps
+npm test                           # 173 shared + 30 API unit tests
+npm run typecheck                  # API, customer app, courier app, merchant console
+
+# Integration tests against a real PostGIS (24 tests: SQL, money, subscriptions,
+# referrals, recurring, group and multi-store orders)
+export DATABASE_URL=postgresql://liefero:liefero@localhost:5432/liefero?schema=public
+npm run migrate:deploy -w @liefero/api
+NODE_ENV=test JWT_ACCESS_SECRET=dev-access-secret JWT_REFRESH_SECRET=dev-refresh-secret \
+  npm run test:integration -w @liefero/api
 ```
 
-CI runs all of the above on every push.
+CI runs all of the above on every push, plus a check that `schema.prisma` has
+not drifted from the committed migrations.
 
 ## What's actually built
 
@@ -111,6 +119,44 @@ thread closes after delivery and is purged at 90 days.
 visible wage guarantee, offers with an assignment explanation, delivery flow,
 ID verification.
 
+**Production plumbing** — a transactional outbox: domain events are written in
+the same transaction as the change and delivered with retries, then parked for a
+human if they keep failing. Handlers are idempotent. Also idempotency keys on
+every money-moving endpoint, circuit breakers around routing and the PSP, and
+correlation ids from request through outbox.
+
+**Risk engine** — scored ALLOW / REVIEW / BLOCK at signup, checkout, top-up,
+refund and referral, with an explanation for every decision (GDPR Art. 22), a
+human review queue, and checks for referral farms and courier–customer
+collusion.
+
+**Dispatch and prediction** — joint courier assignment (Hungarian algorithm),
+batching by cheapest insertion with ride-time limits for hot food, a learned
+ETA that promises at its P80, per-merchant prep-time estimates, and a demand
+forecast that positions idle couriers.
+
+**Liefero Plus** — a monthly or annual subscription: free delivery above a
+threshold, a lower service fee and a cashback boost. Built to German
+subscription law (§11 of the compliance doc): the "Zahlungspflichtig
+abonnieren" button, the §312k cancellation button, one free trial per
+customer, and dunning that ends an unpaid subscription instead of leaving it
+running.
+
+**Referrals** — "give €5, get €5". Paid on a real delivered order, never at
+signup. The referrer is paid only after a refund-free hold, identity checks and
+a monthly cap.
+
+**Recurring orders** — "every Tuesday at 18:00", kept in Berlin time across
+clock changes. Each run is priced fresh, never charged above the customer's
+limit, and authorised off-session. One tap to skip, pause or stop.
+
+**Group orders** — a shared basket where everyone pays their own share on their
+own card. The platform never moves money between users.
+
+**Multi-store baskets** — two nearby shops in one delivery for an extra pickup
+fee. Each shop sees and progresses only its own part, the courier confirms each
+pickup, hot food is collected last, and each seller issues its own invoice.
+
 ### Payments: what "built" means here
 
 The flow is complete and tested — authorise at placement, capture at delivery,
@@ -137,6 +183,18 @@ fails closed on any actor type nobody has explicitly handled.
 
 If you fork this before that commit, take the fix.
 
+A later audit found money bugs of the same severity, fixed in "Close the credit
+leak":
+
+- Credit applied at checkout was discounted but not deducted, so a customer
+  could reuse the same balance on every order.
+- Cancelling an unaccepted order turned its full value into wallet credit and
+  left the card hold in place.
+- `/payments/refund` accepted any customer token, with no cap.
+- Delivery settlement marked payments captured without ever calling the PSP.
+
+Each one now has a regression test against a real database.
+
 ## Not built
 
 - Push notifications (chat currently relies on a WebSocket plus a poll fallback,
@@ -144,11 +202,17 @@ If you fork this before that commit, take the fix.
 - Voice calling — chat covers the need; a bridged-number call path is not built
 - Media storage is in-memory (`MemoryStorage`); swap in an S3-compatible
   EU-region bucket before any real use
-- No migration has been generated — run `prisma migrate dev` against a live
-  Postgres to create one
 - Points expiry is recorded per transaction but nothing sweeps expired points yet
 - The retention sweep exists but nothing schedules it
 - Merchant staff invite/management UI — accounts are created by seed or ops
+- Wallet credit cannot be used on group orders yet. Shares are card-only, so an
+  unwind never has to return several people's credit at once.
+- Store-side partial rejection in a multi-store basket: either shop rejecting
+  cancels the whole order
+- Emails and push for the events already emitted (subscription confirmations,
+  recurring reminders, referral payouts). The events are in the outbox; nothing
+  sends them yet. The §312k cancellation confirmation has to be sent on a durable
+  medium before launch.
 - Courier passwords are not yet self-serve; `/auth/courier/login` verifies
   against a placeholder hash until onboarding lands
 

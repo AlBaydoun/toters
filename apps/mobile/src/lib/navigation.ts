@@ -18,6 +18,11 @@ export type RootStackParamList = {
   Tip: { orderId: string; courierName: string | null };
   Review: { orderId: string; courierName: string | null; courierPhotoUrl: string | null };
   AddressPicker: undefined;
+  Plus: undefined;
+  Referral: undefined;
+  Recurring: undefined;
+  /** With a group id for a member; without one it shows join-by-code. */
+  GroupOrder: { groupId?: string } | undefined;
   Waitlist: undefined;
 };
 

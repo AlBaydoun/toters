@@ -115,10 +115,11 @@ export const api = {
 
   cart: () => request<Cart>("/cart"),
 
-  addToCart: (productId: string, quantity: number, optionIds: string[] = []) =>
+  /** `addToSameDelivery` adds a second nearby store to one delivery, for an extra pickup fee. */
+  addToCart: (productId: string, quantity: number, optionIds: string[] = [], addToSameDelivery = false) =>
     request<Cart>("/cart/items", {
       method: "POST",
-      body: JSON.stringify({ productId, quantity, optionIds }),
+      body: JSON.stringify({ productId, quantity, optionIds, addToSameDelivery }),
     }),
 
   updateCartItem: (itemId: string, quantity: number) =>
@@ -135,7 +136,7 @@ export const api = {
   tracking: (orderId: string) => request<Tracking>(`/orders/${orderId}/tracking`),
 
   cancelOrder: (orderId: string, reason?: string) =>
-    request<{ charged: number; refundedAsCredit: number }>(`/orders/${orderId}/cancel`, {
+    request<CancelResult>(`/orders/${orderId}/cancel`, {
       method: "POST",
       body: JSON.stringify({ reason }),
     }),
@@ -213,6 +214,72 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // --- Liefero Plus -------------------------------------------------------
+  plans: () => request<Plan[]>("/plans"),
+  subscription: () => request<SubscriptionState>("/me/subscription"),
+  subscribe: (planCode: string, consentToImmediateStart: boolean, idempotencyKey: string) =>
+    request<{ id: string; status: string; trialDays: number }>("/me/subscription", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify({ planCode, consentToImmediateStart }),
+    }),
+  cancellationPreview: () =>
+    request<{ effectiveAt: string; duringTrial: boolean; confirmButtonLabel: string; note: string }>(
+      "/me/subscription/cancellation",
+    ),
+  cancelSubscription: (reason?: string) =>
+    request<{ cancelled: true; receivedAt: string; effectiveAt: string; message: string }>("/me/subscription/cancel", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  // --- Referrals ------------------------------------------------------------
+  referral: () => request<ReferralOverview>("/me/referral"),
+  applyReferral: (code: string) =>
+    request<{ id: string; reward: number; unlocksWith: string }>("/me/referral/apply", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+
+  // --- Recurring orders -----------------------------------------------------
+  recurring: () => request<RecurringOrder[]>("/me/recurring"),
+  createRecurring: (body: {
+    merchantId: string; addressId: string; frequency: "WEEKLY" | "BIWEEKLY";
+    weekday: number; localTime: string; priceCeiling: number;
+    items: { productId: string; quantity: number; optionIds?: string[] }[];
+  }) => request<RecurringOrder & { currentTotal: number }>("/me/recurring", { method: "POST", body: JSON.stringify(body) }),
+  updateRecurring: (id: string, body: { status?: "ACTIVE" | "PAUSED"; skipNext?: boolean; priceCeiling?: number }) =>
+    request<RecurringOrder>(`/me/recurring/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteRecurring: (id: string) => request<{ status: "CANCELLED" }>(`/me/recurring/${id}`, { method: "DELETE" }),
+  runRecurringNow: (id: string) =>
+    request<{ outcome: string; orderId: string }>(`/me/recurring/${id}/run-now`, { method: "POST", body: "{}" }),
+
+  // --- Group orders ---------------------------------------------------------
+  createGroup: (merchantId: string, addressId: string) =>
+    request<{ id: string; joinCode: string; expiresAt: string }>("/group-orders", {
+      method: "POST",
+      body: JSON.stringify({ merchantId, addressId }),
+    }),
+  joinGroup: (code: string) =>
+    request<GroupOrder>("/group-orders/join", { method: "POST", body: JSON.stringify({ code }) }),
+  group: (id: string) => request<GroupOrder>(`/group-orders/${id}`),
+  setGroupItems: (id: string, items: { productId: string; quantity: number; optionIds?: string[] }[]) =>
+    request<GroupOrder>(`/group-orders/${id}/items`, { method: "PUT", body: JSON.stringify({ items }) }),
+  lockGroup: (id: string, unpaidPolicy: "DROP_ITEMS" | "HOST_COVERS") =>
+    request<GroupOrder>(`/group-orders/${id}/lock`, { method: "POST", body: JSON.stringify({ unpaidPolicy }) }),
+  unlockGroup: (id: string) => request<GroupOrder>(`/group-orders/${id}/unlock`, { method: "POST", body: "{}" }),
+  confirmGroupShare: (id: string, actionCompleted = false) =>
+    request<GroupOrder & { requiresAction?: boolean; actionToken?: string | null }>(`/group-orders/${id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ actionCompleted }),
+    }),
+  placeGroup: (id: string) =>
+    request<{ orderId: string; grandTotal: number; shares: { participantId: string; amount: number }[]; requiresAction: boolean }>(
+      `/group-orders/${id}/place`,
+      { method: "POST", body: "{}" },
+    ),
+  leaveGroup: (id: string) => request<{ left: true }>(`/group-orders/${id}/me`, { method: "DELETE" }),
 
   createButler: (body: { addressId: string; request: string; budget: number }) =>
     request<{ orderId: string; reference: string; authorisedTotal: number }>("/butler", {
@@ -400,4 +467,79 @@ export interface Tracking {
   } | null;
   timeline: { status: string; at: string }[];
   cancellation: { tier: string; customerMayCancel: boolean; explanationKey: string };
+}
+
+/**
+ * What a cancellation did with the money. Card money goes back to the card and
+ * credit back to the wallet — reported separately, because they are.
+ * The `null`s mean the unwind is still being processed.
+ */
+export interface CancelResult {
+  status: "CANCELLED";
+  charged: number;
+  cardHoldReleased: boolean | null;
+  capturedFromCard: number | null;
+  creditRestored: number | null;
+  settlementPending: boolean;
+}
+
+export interface Plan {
+  code: string;
+  interval: "MONTHLY" | "ANNUAL";
+  price: number;
+  trialDays: number;
+  benefits: { freeDeliveryThreshold: number | null; serviceFeeDiscountBps: number; cashbackBoostBps: number };
+  terms: { initialTermMonths: number; afterInitialTerm: string; cancellation: string; withdrawal: string; trial: string | null };
+}
+
+export type SubscriptionState =
+  | { active: false; cancellationButtonLabel: string }
+  | {
+      active: true;
+      id: string;
+      status: "TRIALING" | "ACTIVE" | "CANCELLING";
+      planCode: string;
+      period: { start: string; end: string; price: number; inTrial: boolean };
+      cancelEffectiveAt: string | null;
+      savings: {
+        periodPrice: number; deliveryFeesSaved: number; serviceFeesSaved: number;
+        extraCashback: number; totalSaved: number; net: number; paysForItself: boolean;
+      };
+      cancellationButtonLabel: string;
+    };
+
+export interface ReferralOverview {
+  code: string;
+  rewards: { friendGets: number; youGet: number; qualifyingOrderMinimum: number; holdDays: number };
+  terms: string;
+  stats: { invited: number; pending: number; rewarded: number; earned: number };
+}
+
+export interface RecurringOrder {
+  id: string;
+  status: "ACTIVE" | "PAUSED" | "CANCELLED";
+  frequency: "WEEKLY" | "BIWEEKLY";
+  weekday: number;
+  localTime: string;
+  priceCeiling: number;
+  nextRunAt: string | null;
+  skipNext: boolean;
+  merchantName?: string;
+  upcoming?: string[];
+}
+
+export interface GroupOrder {
+  id: string;
+  status: "OPEN" | "LOCKED" | "PLACED" | "CANCELLED";
+  joinCode: string | null;
+  expiresAt: string;
+  isHost: boolean;
+  unpaidPolicy: "DROP_ITEMS" | "HOST_COVERS";
+  placedOrderId: string | null;
+  participants: {
+    id: string; isYou: boolean; isHost: boolean;
+    status: "JOINED" | "CONFIRMED" | "REQUIRES_ACTION" | "LEFT";
+    items: { productId: string; quantity: number; optionIds: string[]; note: string | null }[];
+    amountDue: number | null;
+  }[];
 }

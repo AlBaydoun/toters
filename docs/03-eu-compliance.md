@@ -17,20 +17,36 @@ German rates that apply to this business:
 | Prepared hot food, delivered | **7 %** | The 19 % restaurant rate applies to *on-premise* service, which we never do |
 | Non-food retail, electronics | **19 %** | |
 | Most groceries (staples) | **7 %** | Luxury items (caviar, lobster) are 19 % |
-| Delivery fee | **apportioned** | See below |
+| Delivery fee | **depends on who sells the goods** | See below |
 | Service fee | **19 %** | |
 | Pfand (deposit) | **19 %** | |
 | Tip to courier | **outside scope** | Not consideration for a supply by us |
 
 ### The delivery fee is the subtle one
 
-A delivery charge is a `Nebenleistung` (ancillary supply) to the goods supplied, so it
-**follows the VAT rate of the main supply** rather than carrying a fixed 19 %. For a
-mixed basket (7 % groceries + 19 % beer) the fee must be **apportioned pro rata across
-the rate buckets** by net line value.
+Whether the delivery fee is ancillary to the goods depends on **who supplies the
+goods**, and an earlier version of this doc got that wrong for most of our orders.
 
-`calculateVat()` implements exactly that, and returns a per-rate breakdown so the
-invoice can show `USt. 7 %` and `USt. 19 %` as separate lines — which §14 UStG requires.
+- **Our own dark store** (`ANCILLARY_TO_GOODS`). Liefero sells the goods and
+  delivers them, so the delivery is a `Nebenleistung` (ancillary supply) to the
+  goods. It **follows the VAT rate of the main supply** rather than carrying a fixed
+  19 %. For a mixed basket (7 % groceries + 19 % beer) the fee is **apportioned pro
+  rata across the rate buckets** by net line value.
+- **Marketplace orders** (`SEPARATE_SUPPLY`): a restaurant or shop sells the goods,
+  and Liefero sells the delivery. That is two suppliers making two supplies. A
+  supply cannot be ancillary to *someone else's* supply, so our delivery and service
+  fees are our own **standard-rated 19 %** service, whatever the food is rated at.
+  Apportioning them to 7 % would under-declare our VAT on every restaurant order.
+- **Multi-store baskets** always use `SEPARATE_SUPPLY`. With two sellers the
+  delivery cannot be ancillary to either one's goods.
+
+`calculateVat()` takes the treatment explicitly (`deliveryTreatmentFor(merchantType)`
+picks it) and returns both a per-rate breakdown, so the invoice can show `USt. 7 %`
+and `USt. 19 %` as separate lines as §14 UStG requires, and a `bySupplier` split:
+the merchant's VAT on goods and Liefero's VAT on fees. Those go on **separate
+invoices**, because each supplier invoices its own supply. A multi-store order
+stores one invoice per shop plus Liefero's (`Order.invoiceSplit`), and they add up
+to the amount charged; an integration test checks this.
 
 Tips are excluded from the taxable base before apportionment.
 
@@ -219,3 +235,65 @@ Tips can be added up to 48 hours after delivery. Two rules:
   delivery** — cash remains meaningfully used in Germany and is a real acquisition lever.
 - SEPA mandates require pre-notification and carry an 8-week no-questions chargeback
   window; the ledger must hold a reserve against that.
+
+---
+
+## 11. Subscriptions — Liefero Plus (`subscription.ts`, `modules/subscriptions.ts`)
+
+| Rule | Source | How it is enforced |
+|---|---|---|
+| The order button must say *zahlungspflichtig* | §312j(3) BGB | `SUBSCRIBE_BUTTON_LABEL = "Zahlungspflichtig abonnieren"`; the app uses it verbatim. Softer wording makes the contract voidable. |
+| Cancellation button, always reachable, one confirmation | §312k BGB | "Verträge hier kündigen" → one screen → "Jetzt kündigen". There is no retention offer in between. The cancel page is looked up by **contract**, not by benefits, so it stays reachable after a failed payment. Confirmation states when the notice arrived and when it takes effect. |
+| Initial term ≤ 24 months; after it, monthly-cancellable with ≤ 1 month notice | §309 Nr. 9 BGB | `assertPlanCompliant()` runs over every plan at startup. |
+| Withdrawal within 14 days; pro-rata charge only with an express request to start early | §356(4), §357a(2) BGB | A separate, recorded `consentToImmediateStart` switch, off by default. Without it a withdrawal refunds in full. |
+| Refunds to the original payment method | §357(3) BGB | Withdrawal refunds go through the PSP, never to wallet credit. |
+
+Commercial rules that sit next to the legal ones:
+- **One free trial per customer.** The trial is stored on the subscription
+  (`trialDays`), and only a first subscription gets the plan's trial. Otherwise
+  cancel-and-resubscribe would be a permanently free plan.
+- **Dunning.** A failed renewal is retried on days 1, 3 and 6. Benefits continue
+  for a 7-day grace week, and then the subscription ends for non-payment. Before
+  this, a failed renewal kept the benefits running forever.
+- **Honest savings.** The savings report shows what Plus saved minus what it
+  cost, even when the result is negative.
+
+## 12. Referrals, group orders, recurring orders
+
+- **Referral rewards are granted credit**, so they can be spent but never paid
+  out. That keeps them inside the ZAG limited-network exception (§9). Neither side
+  is paid at signup. The friend is rewarded on delivery of a first order ≥ €15. The
+  referrer is rewarded after that order has gone 7 days without a refund, has
+  passed the identity checks, and is within a monthly cap. The conditions are
+  shown in full on the invite screen, which helps with UWG transparency for
+  promotional offers.
+- **Group orders: each participant pays the platform for their own share.**
+  Participants never pay the host. If they did, we would be moving money between
+  users, which is a payment service under the ZAG and would put the whole wallet
+  exemption at risk. Each share is a separate authorisation on one order, and
+  delivery capture is split across them in proportion. Age checks are per
+  participant, for their own items.
+- **Recurring orders** are priced fresh at each run and never charged above the
+  ceiling the customer set. Above it, they are asked instead, which mirrors the
+  over-capture rule in §10. A reminder goes out a day before each run; that is
+  the SEPA pre-notification requirement and good practice for cards too. Runs
+  are authorised off-session, as merchant-initiated transactions. If the bank
+  asks for SCA, the hold is released, never left pending.
+
+## 13. Money integrity — what the tests guarantee
+
+Every movement of wallet credit goes through one ledger (`lib/ledger.ts`), and
+every order that is not fulfilled is unwound by one function
+(`lib/settlement.ts`). This came out of a confirmed bug: cashback raised the total
+balance but not its buckets, so a credit discount at checkout deducted nothing and
+could be reused indefinitely. The integration suite now checks against a real
+Postgres that:
+
+- a credit discount deducts exactly the credit, inside the order's transaction;
+- two concurrent spends cannot both use the same balance;
+- a free cancellation releases the card hold and restores only the credit that
+  was spent, without turning card money into credit;
+- a goods-only cancellation captures the goods from the card;
+- an unwind that runs twice restores credit once;
+- refunds are staff-only, capped at what was paid, and go back to the bucket
+  the money came from.

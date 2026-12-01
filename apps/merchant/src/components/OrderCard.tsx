@@ -49,6 +49,7 @@ export function OrderCard({ order, onChange }: { order: QueueOrder; onChange: ()
           {waiting} Min wartend
         </span>
         <span className="muted">· {order.destination}</span>
+        {order.multiStore ? <span style={{ color: "var(--warn)" }}>· Zusammen mit einem zweiten Geschäft</span> : null}
         {order.fulfilmentMode === "SCHEDULED" && order.scheduledFor ? (
           <span style={{ color: "var(--warn)" }}>
             · geplant {new Date(order.scheduledFor).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}
@@ -99,6 +100,8 @@ export function OrderCard({ order, onChange }: { order: QueueOrder; onChange: ()
             <button className="btn-secondary" onClick={() => setRejecting(false)}>Zurück</button>
           </div>
         </div>
+      ) : waitingOnOtherShop(order) ? (
+        <div className="muted">{waitingOnOtherShop(order)}</div>
       ) : order.status === "AWAITING_MERCHANT" ? (
         <div>
           <div className="muted" style={{ marginBottom: 8, fontSize: 14 }}>
@@ -138,4 +141,19 @@ function statusLabel(status: string): string {
     DELIVERED: "Geliefert",
   };
   return labels[status] ?? status;
+}
+
+/**
+ * In a two-shop basket the order moves on only when both shops have done their
+ * step. Say so, instead of showing buttons that have already been pressed.
+ */
+function waitingOnOtherShop(order: QueueOrder): string | null {
+  if (!order.multiStore) return null;
+  if (order.status === "AWAITING_MERCHANT" && order.fulfilmentStatus === "ACCEPTED") {
+    return "Angenommen — wartet auf das zweite Geschäft.";
+  }
+  if (order.status === "PREPARING" && order.fulfilmentStatus === "READY") {
+    return "Bereit — der Kurier holt ab, sobald das zweite Geschäft fertig ist.";
+  }
+  return null;
 }
