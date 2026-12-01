@@ -55,10 +55,14 @@ export interface Psp {
    * authorised is not a capture — it needs a fresh authorisation and, on cards,
    * a fresh SCA. Implementations must reject it rather than silently over-charge.
    */
-  capture(providerRef: string, amount: Money, authorised: Money): Promise<CaptureResult>;
+  capture(providerRef: string, amount: Money, authorised: Money, idempotencyKey?: string): Promise<CaptureResult>;
   refund(providerRef: string, amount: Money, reason: string): Promise<RefundResult>;
-  /** Release an authorisation we will never capture (rejection, cancellation). */
-  void(providerRef: string): Promise<void>;
+  /**
+   * Release an authorisation we will never capture (rejection, cancellation).
+   * With an idempotency key a retry replays the first answer instead of failing
+   * on an intent that is already cancelled.
+   */
+  void(providerRef: string, idempotencyKey?: string): Promise<void>;
 }
 
 export class OverCaptureError extends Error {
@@ -73,12 +77,17 @@ export class OverCaptureError extends Error {
  * cases we need to exercise — SCA challenges and hard declines — because those
  * paths are where real money bugs live and they are otherwise unreachable in tests.
  */
+/** A method token FakePsp always declines. */
+export const FAKE_DECLINED_METHOD = "pm_card_declined";
+
 export class FakePsp implements Psp {
   private authorisations = new Map<string, { amount: Money; captured: Money; voided: boolean }>();
   private seq = 0;
 
   async authorise(input: AuthoriseInput): Promise<AuthoriseResult> {
     if (input.amount <= 0) throw new Error("Authorisation amount must be positive");
+    // Hard decline, keyed on the method like Stripe's test cards.
+    if (input.methodRef === FAKE_DECLINED_METHOD) throw new Error("card_declined");
 
     const ref = `fake_auth_${++this.seq}`;
     this.authorisations.set(ref, { amount: input.amount, captured: 0, voided: false });
@@ -95,7 +104,7 @@ export class FakePsp implements Psp {
     };
   }
 
-  async capture(providerRef: string, amount: Money, authorised: Money): Promise<CaptureResult> {
+  async capture(providerRef: string, amount: Money, authorised: Money, _key?: string): Promise<CaptureResult> {
     const record = this.authorisations.get(providerRef);
     if (!record) throw new Error(`Unknown authorisation ${providerRef}`);
     if (record.voided) throw new Error(`Authorisation ${providerRef} was voided`);
@@ -112,7 +121,7 @@ export class FakePsp implements Psp {
     return { providerRef, refundedAmount: amount };
   }
 
-  async void(providerRef: string): Promise<void> {
+  async void(providerRef: string, _key?: string): Promise<void> {
     const record = this.authorisations.get(providerRef);
     if (record) record.voided = true;
   }
@@ -189,12 +198,13 @@ export class StripePsp implements Psp {
     };
   }
 
-  async capture(providerRef: string, amount: Money, authorised: Money): Promise<CaptureResult> {
+  async capture(providerRef: string, amount: Money, authorised: Money, idempotencyKey?: string): Promise<CaptureResult> {
     if (amount > authorised) throw new OverCaptureError(authorised, amount);
 
     const intent = await this.call<{ id: string; amount_received: number }>(
       `payment_intents/${providerRef}/capture`,
       { amount_to_capture: String(amount) },
+      idempotencyKey,
     );
     return { providerRef: intent.id, capturedAmount: intent.amount_received };
   }
@@ -208,15 +218,27 @@ export class StripePsp implements Psp {
     return { providerRef: refund.id, refundedAmount: refund.amount };
   }
 
-  async void(providerRef: string): Promise<void> {
-    await this.call(`payment_intents/${providerRef}/cancel`, {});
+  async void(providerRef: string, idempotencyKey?: string): Promise<void> {
+    await this.call(`payment_intents/${providerRef}/cancel`, {}, idempotencyKey);
   }
 }
 
+let instance: Psp | null = null;
+
+/**
+ * One PSP client per process.
+ *
+ * This used to construct a new client on every call. Stripe's client is
+ * stateless so that was harmless in production — but each FakePsp kept its own
+ * in-memory authorisations, so a void issued by one module could not find a hold
+ * placed by another. That broke exactly the cross-module flows (cancel, reject,
+ * refund) that development and tests exist to exercise.
+ */
 export function createPsp(): Psp {
+  if (instance) return instance;
   const key = process.env.STRIPE_SECRET_KEY;
   // Without a key we are in local development or tests; failing loudly here
   // would block every developer who isn't working on payments.
-  if (!key || key.startsWith("sk_test_xxx")) return new FakePsp();
-  return new StripePsp(key);
+  instance = !key || key.startsWith("sk_test_xxx") ? new FakePsp() : new StripePsp(key);
+  return instance;
 }

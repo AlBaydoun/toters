@@ -1,5 +1,5 @@
 import { type Money, applyBps, apportion, clampNonNegative } from "./money.js";
-import { calculateVat, depositFor, type CountryCode, type VatCategory } from "./vat.js";
+import { calculateVat, depositFor, type CountryCode, type VatCategory, type DeliveryTreatment } from "./vat.js";
 
 /**
  * The delivery fee is evaluated on every store card in a list view, so it must be
@@ -104,6 +104,10 @@ export interface QuoteInput {
   creditAvailable?: Money;
   tipAmount?: Money;
   country?: CountryCode;
+  /** Marketplace orders are SEPARATE_SUPPLY; see deliveryTreatmentFor(). */
+  deliveryTreatment?: DeliveryTreatment;
+  /** Subscriber discount on the service fee, basis points. */
+  serviceFeeDiscountBps?: number;
 }
 
 export interface Quote {
@@ -117,6 +121,8 @@ export interface Quote {
   tipAmount: Money;
   grandTotal: Money;
   vatBreakdown: Record<string, Money>;
+  /** VAT per invoicing party — the merchant's goods and Liefero's own fees. */
+  vatBySupplier: { goods: Record<string, Money>; platform: Record<string, Money> };
   totalVat: Money;
   requiredAge: number | null;
 }
@@ -149,7 +155,8 @@ export function buildQuote(input: QuoteInput): Quote {
 
   const deliveryInput = { ...input.delivery, subtotal: itemsSubtotal };
   const deliveryResult = calculateDeliveryFee(deliveryInput);
-  const serviceFee = calculateServiceFee(itemsSubtotal);
+  const baseServiceFee = calculateServiceFee(itemsSubtotal);
+  const serviceFee = baseServiceFee - applyBps(baseServiceFee, input.serviceFeeDiscountBps ?? 0);
 
   // --- Promotions. The discount base EXCLUDES deposits: Pfand is a statutory
   // --- pass-through and is never discountable.
@@ -189,6 +196,7 @@ export function buildQuote(input: QuoteInput): Quote {
     discountTotal,
     tipAmount,
     country,
+    deliveryTreatment: input.deliveryTreatment,
   });
 
   return {
@@ -202,6 +210,7 @@ export function buildQuote(input: QuoteInput): Quote {
     tipAmount,
     grandTotal,
     vatBreakdown: vat.breakdown,
+    vatBySupplier: vat.bySupplier,
     totalVat: vat.totalVat,
     requiredAge,
   };

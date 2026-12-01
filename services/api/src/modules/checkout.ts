@@ -7,10 +7,14 @@ import { zoneForPoint } from "../lib/geo.js";
 import { idempotent } from "../lib/idempotency.js";
 import { gate } from "./risk.js";
 import { placementEtaFeatures, predictEta } from "../lib/intelligence.js";
+import { liveSubscription } from "../lib/subscription-state.js";
 import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { spendWallet } from "./wallet.js";
+import { InsufficientCreditError } from "../lib/ledger.js";
 import {
+  deliveryTreatmentFor,
+  subscription as sub,
   buildQuote,
   haversineKm,
   isOldEnough,
@@ -60,7 +64,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       throw conflict("ACTIVE_ORDER_EXISTS", "You already have an order in progress.");
     }
 
-    const { quote, cart, address, lines, user, merchant } = await priceCart(userId, body);
+    const { quote, cart, address, lines, user, merchant, subscriptionSavings } = await priceCart(userId, body);
 
     // --- LMIV hard gate. Cheaper to lose the order than to take a Bußgeld.
     const incomplete = cart.items.filter(
@@ -159,6 +163,7 @@ export default async function checkoutRoutes(app: FastifyInstance) {
           requiredAge: quote.requiredAge,
           etaMinutes: etaPrediction.promised,
           etaFeatures: etaFeatures as never,
+          subscriptionSavings: subscriptionSavings ?? undefined,
           placedAt: new Date(),
           items: {
             create: cart.items.map((item) => ({
@@ -186,6 +191,14 @@ export default async function checkoutRoutes(app: FastifyInstance) {
         },
       });
 
+      // Inside the order's transaction: the order exists with its credit
+      // discount only if the credit was actually taken. A concurrent checkout
+      // that spent the same balance first makes this throw and the order roll
+      // back, rather than both orders getting the discount.
+      if (quote.creditApplied > 0) {
+        await spendWallet(tx, userId, quote.creditApplied, created.id);
+      }
+
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
       await tx.cart.update({ where: { id: cart.id }, data: { merchantId: null, promoCode: null } });
 
@@ -207,14 +220,12 @@ export default async function checkoutRoutes(app: FastifyInstance) {
       );
 
       return created;
+    }).catch((error: unknown) => {
+      if (error instanceof InsufficientCreditError) {
+        throw conflict("CREDIT_CHANGED", "Your balance changed while you were checking out. Please review your order again.");
+      }
+      throw error;
     });
-
-    // Spend wallet balance through the shared splitter so granted balance drains
-    // before purchased. Doing it here rather than inside the transaction above
-    // keeps one implementation of the bucket rules instead of two.
-    if (quote.creditApplied > 0) {
-      await spendWallet(userId, quote.creditApplied, order.id);
-    }
 
     reply.code(201);
     return {
@@ -309,16 +320,33 @@ async function priceCart(userId: string, body: z.infer<typeof quoteBody>) {
     minimumAge: item.product.minimumAge,
   }));
 
+  // Subscriber benefits still apply while a cancellation is pending — the
+  // customer keeps what they paid for until the effective date.
+  const live = await liveSubscription(userId);
+  const benefits = sub.benefitsFor(live?.plan ?? null);
+  const zoneThreshold = merchant.zone?.freeDeliveryAbove ?? null;
+  const freeDeliveryAbove =
+    benefits.freeDeliveryAbove != null && zoneThreshold != null
+      ? Math.min(benefits.freeDeliveryAbove, zoneThreshold)
+      : benefits.freeDeliveryAbove ?? zoneThreshold;
+
+  // Marketplace orders: the merchant sells the goods and Liefero the delivery,
+  // so the fees are Liefero's own standard-rated supply. See vat.ts.
+  const deliveryTreatment = deliveryTreatmentFor(merchant.type);
+
+  const deliveryInput = {
+    baseFee: merchant.zone?.baseDeliveryFee ?? 349,
+    distanceKm,
+    demandRatio: 1,
+    subtotal: 0,
+    minimumBasket: merchant.minimumBasket ?? merchant.zone?.minimumBasket ?? 1000,
+  };
+
   const quote = buildQuote({
     lines,
-    delivery: {
-      baseFee: merchant.zone?.baseDeliveryFee ?? 349,
-      distanceKm,
-      demandRatio: 1,
-      subtotal: 0,
-      minimumBasket: merchant.minimumBasket ?? merchant.zone?.minimumBasket ?? 1000,
-      freeDeliveryAbove: merchant.zone?.freeDeliveryAbove,
-    },
+    deliveryTreatment,
+    serviceFeeDiscountBps: benefits.serviceFeeDiscountBps,
+    delivery: { ...deliveryInput, freeDeliveryAbove },
     promotion: promotion
       ? {
           type: promotion.type as "PERCENTAGE_OFF" | "FIXED_OFF" | "FREE_DELIVERY",
@@ -327,12 +355,41 @@ async function priceCart(userId: string, body: z.infer<typeof quoteBody>) {
           minimumBasket: promotion.minimumBasket,
         }
       : null,
-    creditAvailable: body.useCredit ? user.creditBalance : 0,
+    // From the buckets, which are what a spend actually draws on. A bucket in
+    // debt from a clawback counts as zero rather than reducing the other.
+    creditAvailable: body.useCredit
+      ? Math.max(0, user.purchasedBalance) + Math.max(0, user.grantedBalance)
+      : 0,
     tipAmount: body.tipAmount,
     country: "DE",
   });
 
-  return { quote, cart, address, merchant, lines, user };
+  // What Plus saved, against the same basket priced without it. Frozen now —
+  // the fee depended on this moment's distance and demand and cannot be
+  // reconstructed later for the subscriber's savings report.
+  let subscriptionSavings: { deliveryFeeWaived: number; serviceFeeDiscount: number } | null = null;
+  if (live) {
+    const without = buildQuote({
+      lines,
+      deliveryTreatment,
+      delivery: { ...deliveryInput, freeDeliveryAbove: zoneThreshold },
+      promotion: promotion
+        ? {
+            type: promotion.type as "PERCENTAGE_OFF" | "FIXED_OFF" | "FREE_DELIVERY",
+            value: promotion.value,
+            maxDiscount: promotion.maxDiscount,
+            minimumBasket: promotion.minimumBasket,
+          }
+        : null,
+      country: "DE",
+    });
+    subscriptionSavings = {
+      deliveryFeeWaived: Math.max(0, without.deliveryFee - quote.deliveryFee),
+      serviceFeeDiscount: Math.max(0, without.serviceFee - quote.serviceFee),
+    };
+  }
+
+  return { quote, cart, address, merchant, lines, user, subscriptionSavings, deliveryTreatment };
 }
 
 function optionsDelta(item: { options: { option: { priceDelta: number } }[] }): number {

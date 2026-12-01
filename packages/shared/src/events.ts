@@ -59,7 +59,16 @@ export type EventName =
   | "risk.blocked"
   // Identity
   | "user.registered"
-  | "user.device_seen";
+  | "user.device_seen"
+  // Subscriptions
+  | "subscription.started"
+  | "subscription.cancelled"
+  | "subscription.trial_ending"
+  // Growth and baskets
+  | "referral.applied"
+  | "referral.paid"
+  | "group_order.placed"
+  | "recurring.run";
 
 /** Every event carries these. */
 export interface EventEnvelope<T = unknown> {

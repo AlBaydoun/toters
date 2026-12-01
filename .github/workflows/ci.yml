@@ -66,6 +66,11 @@ jobs:
           --health-retries 12
     env:
       DATABASE_URL: postgresql://liefero:liefero@localhost:5432/liefero?schema=public
+      # The money tests boot the real server; test mode keeps its background
+      # workers off so the suite drives the outbox itself.
+      NODE_ENV: test
+      JWT_ACCESS_SECRET: ci-access-secret-not-real
+      JWT_REFRESH_SECRET: ci-refresh-secret-not-real
     steps:
       - uses: actions/checkout@v4
 
@@ -99,6 +104,6 @@ jobs:
           psql -h localhost -U liefero -d liefero -c "CREATE DATABASE liefero_shadow;"
           ./scripts/check-migration-drift.sh
 
-      - name: SQL integration tests
+      - name: SQL and money integration tests
         run: npm run test:integration -w @liefero/api
 

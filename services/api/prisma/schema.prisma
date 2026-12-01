@@ -119,6 +119,12 @@ model User {
   lateTips          LateTip[]
   deviceLinks       DeviceAccount[]
   riskAssessments   RiskAssessment[]
+  /// The code this customer shares. Unique, and free of characters people confuse.
+  referralCode      String?    @unique
+  subscriptions     Subscription[]
+  groupOrdersHosted GroupOrder[] @relation("GroupOrdersHosted")
+  groupParticipations GroupParticipant[]
+  recurringOrders   RecurringOrder[]
   referralsMade     Referral[] @relation("ReferralsMade")
   referralReceived  Referral?  @relation("ReferralReceived")
   refreshTokens     RefreshToken[]
@@ -273,6 +279,9 @@ model Merchant {
   reviews         Review[]
   punchCards      PunchCard[]
   cashbackCampaigns CashbackCampaign[]
+  groupOrders     GroupOrder[]
+  recurringOrders RecurringOrder[]
+  fulfilments     OrderFulfilment[]
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
@@ -426,6 +435,7 @@ model Product {
   optionGroups   OptionGroup[]
   cartItems      CartItem[]
   orderItems     OrderItem[]
+  groupItems     GroupItem[]
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
@@ -563,6 +573,19 @@ model Order {
   /// rates to be shown separately on the invoice.
   vatBreakdown     Json
 
+  /// Items from more than one shop in one delivery.
+  multiStore       Boolean    @default(false)
+  /// What Liefero Plus saved on this order, frozen at checkout:
+  /// { deliveryFeeWaived, serviceFeeDiscount }. Recomputing later is impossible —
+  /// the fee depended on demand and distance at that moment.
+  subscriptionSavings Json?
+  /// Set when this order belongs to a group basket.
+  groupOrderId     String?
+  /// Per-supplier VAT: one invoice per shop for its goods, one from Liefero for
+  /// the delivery (§14 UStG). Null on single-shop orders, where vatBreakdown and
+  /// vatBySupplier on the quote carry it.
+  invoiceSplit     Json?
+
   /// max(item.minimumAge). Drives the courier's ID-check step.
   requiredAge      Int?
   ageVerifiedAt    DateTime?
@@ -599,6 +622,7 @@ model Order {
   creditEntries  CreditEntry[]
   cashbackAward  CashbackAward?
   lateTips       LateTip[]
+  fulfilments    OrderFulfilment[]
 
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
@@ -617,6 +641,9 @@ model OrderItem {
   product       Product?          @relation(fields: [productId], references: [id])
   /// Denormalised: the catalog changes, the invoice must not.
   nameSnapshot  String
+  /// The seller of this line. On a multi-store order it decides whose invoice
+  /// the item belongs on and whose payout it counts towards.
+  merchantId    String?
   unitPrice     Int
   quantity      Int
   vatCategory   VatCategory
@@ -929,6 +956,10 @@ enum PaymentStatus {
   REQUIRES_ACTION   // SCA / 3DS challenge pending
   AUTHORISED
   CAPTURED
+  /// The hold was released without taking any money. Distinct from FAILED, which
+  /// means the payment was declined — conflating them would make the risk
+  /// engine's decline count include every cancelled order.
+  VOIDED
   FAILED
   REFUNDED
   PARTIALLY_REFUNDED
@@ -1079,6 +1110,9 @@ model CashbackAward {
   /// The spend the rate was applied to. Needed for proportional clawback.
   eligibleBase Int
   effectiveBps Int
+  /// The part of `amount` attributable to the Liefero Plus boost, for the
+  /// subscriber's savings report.
+  boostAmount  Int      @default(0)
   /// Reversed on refund. Signed positive; net award is amount - clawedBack.
   clawedBack   Int      @default(0)
   expiresAt    DateTime
@@ -1393,11 +1427,204 @@ model Referral {
   /// Credit granted to each side, gross cents.
   referrerReward Int   @default(0)
   refereeReward  Int   @default(0)
+  /// The referee's first order, which unlocks both rewards.
+  qualifyingOrderId String?
+  refereeRewardedAt DateTime?
+  /// When the referrer was paid, after the hold period.
   paidAt      DateTime?
   createdAt   DateTime @default(now())
 
   @@index([referrerId, createdAt])
   @@index([status])
+}
+
+// ============================================================================
+// Product: subscriptions, group orders, recurring orders, multi-store
+// ============================================================================
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  /// Cancelled but still running until the effective date — §312k BGB requires
+  /// service to continue through what was paid for.
+  CANCELLING
+  ENDED
+  WITHDRAWN
+}
+
+/// Liefero Plus. One live subscription per customer, enforced in code rather
+/// than by a unique index, so a customer can resubscribe after one ends.
+model Subscription {
+  id               String             @id @default(cuid())
+  userId           String
+  user             User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planCode         String
+  status           SubscriptionStatus @default(TRIALING)
+  startedAt        DateTime
+  /// The trial this subscription was actually given — the plan's on a first
+  /// subscription, zero on any later one, so cancel-and-resubscribe cannot farm
+  /// free months. Billing reads this, never the plan's current trial length.
+  trialDays        Int                @default(0)
+  methodId         String?
+  /// §356(4) / §357a(2) BGB: an express, recorded request to start before the
+  /// withdrawal period ends. Without it a withdrawal refunds in full.
+  consentedToImmediateStart Boolean   @default(false)
+  consentRecordedAt DateTime?
+  /// §312k BGB: when the cancellation arrived and when it takes effect, both
+  /// stated in the confirmation the customer receives.
+  cancelReceivedAt  DateTime?
+  cancelEffectiveAt DateTime?
+  cancelReason      String?
+  withdrawnAt       DateTime?
+  invoices          SubscriptionInvoice[]
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([userId, status])
+  @@index([status, cancelEffectiveAt])
+}
+
+model SubscriptionInvoice {
+  id             String       @id @default(cuid())
+  subscriptionId String
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  periodStart    DateTime
+  periodEnd      DateTime
+  amount         Int
+  /// PENDING | PAID | FAILED | REFUNDED
+  status         String       @default("PENDING")
+  /// Charge attempts so far; drives the dunning schedule.
+  attempts       Int          @default(0)
+  lastAttemptAt  DateTime?
+  providerRef    String?
+  refundedAmount Int          @default(0)
+  paidAt         DateTime?
+  createdAt      DateTime     @default(now())
+
+  /// One invoice per period, so a retried billing run can never charge twice.
+  @@unique([subscriptionId, periodStart])
+}
+
+enum GroupOrderStatus {
+  OPEN
+  LOCKED
+  PLACED
+  CANCELLED
+}
+
+/// A shared basket. Each participant pays the PLATFORM for their own share and
+/// never each other: participants paying the host would be moving money between
+/// users, a payment service under the ZAG.
+model GroupOrder {
+  id            String           @id @default(cuid())
+  hostId        String
+  host          User             @relation("GroupOrdersHosted", fields: [hostId], references: [id], onDelete: Cascade)
+  merchantId    String
+  merchant      Merchant         @relation(fields: [merchantId], references: [id])
+  addressId     String
+  /// Short code shared out of band so others can join.
+  joinCode      String           @unique
+  status        GroupOrderStatus @default(OPEN)
+  /// DROP_ITEMS | HOST_COVERS, chosen by the host when locking.
+  unpaidPolicy  String           @default("DROP_ITEMS")
+  lockedAt      DateTime?
+  placedOrderId String?          @unique
+  expiresAt     DateTime
+  participants  GroupParticipant[]
+  createdAt     DateTime         @default(now())
+
+  @@index([hostId, status])
+}
+
+model GroupParticipant {
+  id           String     @id @default(cuid())
+  groupOrderId String
+  groupOrder   GroupOrder @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// JOINED | CONFIRMED | LEFT
+  status       String     @default("JOINED")
+  /// Their share, computed when the host locks the basket.
+  amountDue    Int?
+  /// Their own authorisation against the order. Never a transfer to the host.
+  paymentRef   String?
+  confirmedAt  DateTime?
+  items        GroupItem[]
+  createdAt    DateTime   @default(now())
+
+  @@unique([groupOrderId, userId])
+}
+
+model GroupItem {
+  id            String           @id @default(cuid())
+  participantId String
+  participant   GroupParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  productId     String
+  product       Product          @relation(fields: [productId], references: [id])
+  quantity      Int              @default(1)
+  optionIds     String[]
+  note          String?
+  createdAt     DateTime         @default(now())
+
+  @@index([participantId])
+}
+
+enum RecurringStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+}
+
+/// "My groceries every Tuesday at 18:00." The schedule is stored as wall-clock
+/// time in Berlin, not as an interval, so it survives daylight saving.
+model RecurringOrder {
+  id                  String          @id @default(cuid())
+  userId              String
+  user                User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  merchantId          String
+  merchant            Merchant        @relation(fields: [merchantId], references: [id])
+  addressId           String
+  /// WEEKLY | BIWEEKLY
+  frequency           String
+  /// 0 = Monday … 6 = Sunday
+  weekday             Int
+  /// "HH:MM" in Europe/Berlin
+  localTime           String
+  anchor              DateTime
+  /// The most that may be charged without asking again, gross cents.
+  priceCeiling        Int
+  /// [{ productId, quantity, optionIds }]
+  items               Json
+  status              RecurringStatus @default(ACTIVE)
+  nextRunAt           DateTime?
+  reminderSentFor     DateTime?
+  skipNext            Boolean         @default(false)
+  consecutiveFailures Int             @default(0)
+  lastRunAt           DateTime?
+  lastOrderId         String?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@index([status, nextRunAt])
+  @@index([userId])
+}
+
+/// Per-shop fulfilment on a multi-store order. Each shop accepts and readies its
+/// own part; the order advances only when every shop has.
+model OrderFulfilment {
+  id         String    @id @default(cuid())
+  orderId    String
+  order      Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id])
+  /// PENDING | ACCEPTED | READY | REJECTED
+  status     String    @default("PENDING")
+  acceptedAt DateTime?
+  readyAt    DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([orderId, merchantId])
+  @@index([merchantId, status])
 }
 
 // ============================================================================

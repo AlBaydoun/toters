@@ -4,9 +4,10 @@ import { prisma } from "../lib/prisma.js";
 import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, type PspRail } from "../lib/psp.js";
 import { idempotent } from "../lib/idempotency.js";
+import { grantCredit, debitCredit, spendCredit, type Tx } from "../lib/ledger.js";
 import { gate } from "./risk.js";
 import {
-  quoteTopUp, validateTopUp, walletBalance, refundableBalance, planSpend,
+  quoteTopUp, validateTopUp, walletBalance, refundableBalance,
   assessZagThreshold, validateLateTip,
   MIN_TOPUP, MAX_TOPUP, MAX_WALLET_BALANCE, TOPUP_TIERS, TIP_WINDOW_HOURS, MAX_TIP,
 } from "@liefero/shared";
@@ -227,6 +228,24 @@ export default async function walletRoutes(app: FastifyInstance) {
       orderBy: { createdAt: "desc" },
     });
 
+    // Reserve the balance first, with a guarded debit. Paying out and then
+    // debiting let two concurrent requests both see the same balance and both
+    // send it back to the card.
+    try {
+      await prisma.$transaction((tx) =>
+        debitCredit(tx, {
+          userId,
+          amount: refundable,
+          reason: "TOPUP_REFUND",
+          bucket: "PURCHASED",
+          requireBalance: true,
+          note: "Auszahlung des aufgeladenen Guthabens",
+        }),
+      );
+    } catch {
+      throw conflict("REFUND_IN_PROGRESS", "A refund of this balance is already being processed.");
+    }
+
     let remaining = refundable;
     const refunded: { topUpId: string; amount: number }[] = [];
 
@@ -236,8 +255,12 @@ export default async function walletRoutes(app: FastifyInstance) {
       if (available <= 0) continue;
 
       const take = Math.min(available, remaining);
+      // A failed refund used to be swallowed and the balance debited anyway —
+      // the customer lost the money. Now a failure stops the payout and the
+      // unpaid remainder goes back on the balance below.
       if (topUp.providerRef) {
-        await psp.refund(topUp.providerRef, take, "TOPUP_REFUND").catch(() => undefined);
+        const ok = await psp.refund(topUp.providerRef, take, "TOPUP_REFUND").then(() => true, () => false);
+        if (!ok) break;
       }
       await prisma.topUp.update({
         where: { id: topUp.id },
@@ -252,24 +275,19 @@ export default async function walletRoutes(app: FastifyInstance) {
 
     const paidOut = refundable - remaining;
 
-    await prisma.$transaction(async (tx) => {
-      await tx.creditEntry.create({
-        data: {
+    // Purchased balance with no top-up behind it (an order refunded as credit)
+    // or a failed card refund: return what was not paid out.
+    if (remaining > 0) {
+      await prisma.$transaction((tx) =>
+        grantCredit(tx, {
           userId,
-          bucket: "PURCHASED",
-          amount: -paidOut,
+          amount: remaining,
           reason: "TOPUP_REFUND",
-          note: "Auszahlung des aufgeladenen Guthabens",
-        },
-      });
-      await tx.user.update({
-        where: { id: userId },
-        data: {
-          purchasedBalance: { decrement: paidOut },
-          creditBalance: { decrement: paidOut },
-        },
-      });
-    });
+          bucket: "PURCHASED",
+          note: "Nicht ausgezahlter Betrag zurückgebucht",
+        }),
+      );
+    }
 
     return { refunded: paidOut, remainingGranted: balance.granted, explanation, breakdown: refunded };
   });
@@ -396,84 +414,49 @@ async function captureTopUp(topUpId: string) {
   }
 
   if (topUp.providerRef) {
-    await psp.capture(topUp.providerRef, topUp.amount, topUp.amount);
+    await psp.capture(topUp.providerRef, topUp.amount, topUp.amount, `topup-capture-${topUp.id}`);
   }
 
-  const user = await prisma.$transaction(async (tx) => {
-    await tx.topUp.update({
-      where: { id: topUpId },
+  const credited = await prisma.$transaction(async (tx) => {
+    // Conditional, so two concurrent confirmations cannot both credit.
+    const claimed = await tx.topUp.updateMany({
+      where: { id: topUpId, status: { not: "COMPLETED" } },
       data: { status: "COMPLETED", completedAt: new Date() },
     });
+    if (claimed.count !== 1) return 0;
 
-    await tx.creditEntry.create({
-      data: {
-        userId: topUp.userId,
-        bucket: "PURCHASED",
-        amount: topUp.amount,
-        reason: "TOPUP",
-        note: "Guthaben aufgeladen",
-      },
+    // The charged amount is the customer's money and stays refundable; the
+    // bonus is ours, never is, and expires.
+    await grantCredit(tx, {
+      userId: topUp.userId,
+      amount: topUp.amount,
+      reason: "TOPUP",
+      note: "Guthaben aufgeladen",
     });
-
-    if (topUp.bonusAmount > 0) {
-      await tx.creditEntry.create({
-        data: {
-          userId: topUp.userId,
-          bucket: "GRANTED",
-          amount: topUp.bonusAmount,
-          reason: "TOPUP_BONUS",
-          note: `${(topUp.bonusBps / 100).toFixed(1)}% Aufladebonus`,
-          // Bonus balance expires; purchased balance does not.
-          expiresAt: new Date(Date.now() + 3 * 365 * 86_400_000),
-        },
-      });
-    }
-
-    return tx.user.update({
-      where: { id: topUp.userId },
-      data: {
-        purchasedBalance: { increment: topUp.amount },
-        grantedBalance: { increment: topUp.bonusAmount },
-        creditBalance: { increment: topUp.amount + topUp.bonusAmount },
-      },
+    await grantCredit(tx, {
+      userId: topUp.userId,
+      amount: topUp.bonusAmount,
+      reason: "TOPUP_BONUS",
+      note: `${(topUp.bonusBps / 100).toFixed(1)}% Aufladebonus`,
+      expiresAt: new Date(Date.now() + 3 * 365 * 86_400_000),
     });
+    return topUp.amount + topUp.bonusAmount;
   });
 
-  return { credited: topUp.amount + topUp.bonusAmount, balance: user.creditBalance };
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: topUp.userId } });
+  return { credited, balance: user.creditBalance };
 }
 
 /**
- * Spend wallet balance, draining granted first because it expires. Exported for
- * checkout, so both paths split the buckets identically.
+ * Spend wallet balance inside the caller's transaction, draining granted first
+ * because it expires.
+ *
+ * Takes the transaction rather than opening its own. Checkout used to spend
+ * after the order had committed, so a failed or short spend left a discounted
+ * order behind with nothing deducted.
  */
-export async function spendWallet(userId: string, amount: number, orderId: string) {
-  const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
-  const plan = planSpend(walletBalance(user.purchasedBalance, user.grantedBalance), amount);
-
-  if (plan.total <= 0) return plan;
-
-  await prisma.$transaction(async (tx) => {
-    if (plan.fromGranted > 0) {
-      await tx.creditEntry.create({
-        data: { userId, orderId, bucket: "GRANTED", amount: -plan.fromGranted, reason: "SPEND" },
-      });
-    }
-    if (plan.fromPurchased > 0) {
-      await tx.creditEntry.create({
-        data: { userId, orderId, bucket: "PURCHASED", amount: -plan.fromPurchased, reason: "SPEND" },
-      });
-    }
-    await tx.user.update({
-      where: { id: userId },
-      data: {
-        grantedBalance: { decrement: plan.fromGranted },
-        purchasedBalance: { decrement: plan.fromPurchased },
-        creditBalance: { decrement: plan.total },
-      },
-    });
-  });
-
-  return plan;
+export function spendWallet(tx: Tx, userId: string, amount: number, orderId: string) {
+  return spendCredit(tx, userId, amount, orderId);
 }
 
 function topUpRejectionMessage(reason: string): string {

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, notFound } from "../lib/errors.js";
 import { assertOrderActor } from "../plugins/auth.js";
-import { buildQuote, type QuoteLine, type VatCategory } from "@liefero/shared";
+import { buildQuote, deliveryTreatmentFor, type QuoteLine, type VatCategory } from "@liefero/shared";
 
 /**
  * Grocery substitutions.
@@ -236,6 +236,9 @@ async function recalculateOrder(
     },
     tipAmount: order.tipAmount,
     country: "DE",
+    // Same supply model as checkout, or a substitution would silently switch
+    // the order from marketplace VAT to single-seller VAT.
+    deliveryTreatment: deliveryTreatmentFor(order.merchant?.type),
   });
 
   const depositTotal = order.items

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { env } from "./lib/env.js";
 import { deliverBatch } from "./lib/outbox.js";
 import { registerHandlers } from "./modules/handlers.js";
+import subscriptionRoutes, { runSubscriptionBilling } from "./modules/subscriptions.js";
 import {
   withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
   flushMetrics, observe, increment,
@@ -131,6 +132,24 @@ function startForecastWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalM
   return () => clearInterval(timer);
 }
 
+/**
+ * Subscription billing: trials converting, renewals, dunning retries and
+ * lapses. Hourly is plenty — the dunning schedule is in days — and the run is
+ * safe to overlap with itself, because every charge claims its attempt first.
+ */
+function startSubscriptionWorker(app: Awaited<ReturnType<typeof Fastify>>, intervalMs = 3_600_000) {
+  const run = async () => {
+    const report = await runSubscriptionBilling().catch((error) => {
+      app.log.error({ err: error }, "subscription billing run failed");
+      return null;
+    });
+    if (report && (report.failed > 0 || report.errors > 0)) app.log.warn({ report }, "subscription billing");
+  };
+  const timer = setInterval(() => void run(), intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export async function buildServer() {
   const app = Fastify({
     logger: {
@@ -197,11 +216,12 @@ export async function buildServer() {
   registerHandlers();
   startMetricsFlush();
 
-  const stopWorker = startOutboxWorker(app);
-  // Workers are skipped under test so a suite does not start polling a database.
+  // Workers are skipped under test so a suite does not start polling a database
+  // — and so a test that drives the outbox does it explicitly, deterministically.
+  const stopWorker = env.NODE_ENV === "test" ? () => undefined : startOutboxWorker(app);
   const backgroundWorkers = env.NODE_ENV === "test"
     ? []
-    : [startDispatchWorker(app), startForecastWorker(app)];
+    : [startDispatchWorker(app), startForecastWorker(app), startSubscriptionWorker(app)];
 
   // Drain before exit so a deploy does not leave events and metrics stranded.
   app.addHook("onClose", async () => {
@@ -233,6 +253,7 @@ export async function buildServer() {
   await app.register(opsRoutes, { prefix: "/v1" });
   await app.register(substitutionRoutes, { prefix: "/v1" });
   await app.register(gdprRoutes, { prefix: "/v1" });
+  await app.register(subscriptionRoutes, { prefix: "/v1" });
 
   return app;
 }

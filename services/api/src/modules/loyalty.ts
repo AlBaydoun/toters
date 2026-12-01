@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
+import { grantCredit } from "../lib/ledger.js";
 import { badRequest, notFound } from "../lib/errors.js";
 
 /**
@@ -84,16 +85,20 @@ export default async function loyaltyRoutes(app: FastifyInstance) {
       await tx.loyaltyTransaction.create({
         data: { accountId: account.id, points: -points, reason: "REDEEMED_FOR_CREDIT" },
       });
-      await tx.loyaltyAccount.update({
-        where: { id: account.id },
+      // Guarded like a credit spend: two concurrent redemptions must not both
+      // pass the balance check above and redeem the same points twice.
+      const taken = await tx.loyaltyAccount.updateMany({
+        where: { id: account.id, pointsBalance: { gte: points } },
         data: { pointsBalance: { decrement: points } },
       });
-      await tx.creditEntry.create({
-        data: { userId, amount: creditAmount, reason: "PROMOTION", note: `${points} Punkte eingelöst` },
-      });
-      await tx.user.update({
-        where: { id: userId },
-        data: { creditBalance: { increment: creditAmount } },
+      if (taken.count !== 1) {
+        throw badRequest("INSUFFICIENT_POINTS", "You don't have that many points.");
+      }
+      await grantCredit(tx, {
+        userId,
+        amount: creditAmount,
+        reason: "PROMOTION",
+        note: `${points} Punkte eingelöst`,
       });
     });
 

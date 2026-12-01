@@ -5,6 +5,9 @@ import { badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, OverCaptureError, type PspRail } from "../lib/psp.js";
 import { applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
 import { clawbackCashback } from "./cashback.js";
+import { grantCredit } from "../lib/ledger.js";
+import { releaseOrderFunds, cancellationChargeFor, planUnwind } from "../lib/settlement.js";
+import { idempotent } from "../lib/idempotency.js";
 
 const psp = createPsp();
 
@@ -219,103 +222,115 @@ export default async function paymentRoutes(app: FastifyInstance) {
   });
 
   /**
-   * Refunds. Grocery issues are settled in platform credit — it is instant,
-   * which matters more to a customer than the rail, and it keeps them in the
-   * funnel. Cancellations go back to the original method.
+   * Refunds after the fact: a missing item, a damaged one, a goodwill gesture.
+   * Cancellations do not come through here — they unwind through settlement.
+   *
+   * Staff only. This route used to accept any logged-in user and had no upper
+   * bound when paying out as credit, so a customer could POST a refund of any
+   * size against any order and mint wallet balance.
+   *
+   * Bounded by what the customer actually paid for the order — card captured
+   * plus credit spent — less everything already refunded on it either way.
+   *
+   * Credit lands in the bucket the money came from. A grocery refund of a
+   * card-paid order is the customer's money, so it is PURCHASED and stays
+   * refundable to them; the slice that was paid with granted credit, and any
+   * goodwill, is GRANTED. Refunding cashback-paid goods as purchased balance
+   * would launder our marketing credit into money the customer can withdraw.
    */
-  app.post("/payments/refund", { preHandler: app.requireAuth }, async (request) => {
+  app.post("/payments/refund", { preHandler: app.requireActor("ADMIN") }, idempotent("payments.refund", async (request) => {
     const { orderId, amount, reason, asCredit } = z
       .object({
         orderId: z.string(),
         amount: z.number().int().min(1),
-        reason: z.enum(["REFUND_GROCERY_ISSUE", "REFUND_CANCELLATION", "GOODWILL"]),
+        reason: z.enum(["REFUND_GROCERY_ISSUE", "GOODWILL"]),
         asCredit: z.boolean().default(true),
       })
       .parse(request.body);
 
     const order = await prisma.order.findUnique({
       where: { id: orderId },
-      include: { payments: true },
+      include: { payments: true, creditEntries: true },
     });
     if (!order) throw notFound("Order");
 
     const payment = order.payments.find((p) => p.status === "CAPTURED" || p.status === "PARTIALLY_REFUNDED");
-    const alreadyRefunded = payment?.refundedAmount ?? 0;
-    const refundable = (payment?.capturedAmount ?? 0) - alreadyRefunded;
+    const cardCaptured = order.payments.reduce((sum, p) => sum + p.capturedAmount, 0);
+    const cardRefunded = order.payments.reduce((sum, p) => sum + p.refundedAmount, 0);
 
-    if (!asCredit && amount > refundable) {
-      throw badRequest("REFUND_EXCEEDS_CAPTURE", "Cannot refund more than was captured.", {
-        refundable,
+    const net = (reason: string, bucket?: string) =>
+      order.creditEntries
+        .filter((e) => e.reason === reason && (bucket == null || e.bucket === bucket))
+        .reduce((sum, e) => sum + e.amount, 0);
+    const spentPurchased = -net("SPEND", "PURCHASED") - net("REFUND_CANCELLATION", "PURCHASED");
+    const spentGranted = -net("SPEND", "GRANTED") - net("REFUND_CANCELLATION", "GRANTED");
+    const creditRefundedPurchased = net("REFUND_GROCERY_ISSUE", "PURCHASED") + net("GOODWILL", "PURCHASED");
+    const creditRefundedGranted = net("REFUND_GROCERY_ISSUE", "GRANTED") + net("GOODWILL", "GRANTED");
+
+    const paid = cardCaptured + Math.max(0, spentPurchased) + Math.max(0, spentGranted);
+    const alreadyRefunded = cardRefunded + creditRefundedPurchased + creditRefundedGranted;
+    const refundableTotal = Math.max(0, paid - alreadyRefunded);
+    if (amount > refundableTotal) {
+      throw badRequest("REFUND_EXCEEDS_PAID", "Cannot refund more than the customer paid for this order.", {
+        refundable: refundableTotal,
       });
     }
 
-    await prisma.$transaction(async (tx) => {
-      if (asCredit) {
-        await tx.creditEntry.create({
-          data: { userId: order.userId, orderId: order.id, amount, reason },
-        });
-        await tx.user.update({
-          where: { id: order.userId },
-          data: { creditBalance: { increment: amount } },
-        });
-      } else if (payment?.providerRef) {
-        await psp.refund(payment.providerRef, amount, reason);
-        const total = alreadyRefunded + amount;
-        await tx.payment.update({
-          where: { id: payment.id },
-          data: {
-            refundedAmount: total,
-            status: total >= payment.capturedAmount ? "REFUNDED" : "PARTIALLY_REFUNDED",
-          },
-        });
-      }
-    });
+    const cardRefundable = (payment?.capturedAmount ?? 0) - (payment?.refundedAmount ?? 0);
+    if (!asCredit && amount > cardRefundable) {
+      throw badRequest("REFUND_EXCEEDS_CAPTURE", "Cannot refund more than was captured.", {
+        refundable: cardRefundable,
+      });
+    }
+
+    if (asCredit) {
+      // Money the customer paid in their own funds, not yet refunded.
+      const ownMoneyLeft = Math.max(
+        0,
+        cardCaptured - cardRefunded + Math.max(0, spentPurchased) - creditRefundedPurchased,
+      );
+      const toPurchased = reason === "GOODWILL" ? 0 : Math.min(amount, ownMoneyLeft);
+      await prisma.$transaction(async (tx) => {
+        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: toPurchased, reason, bucket: "PURCHASED" });
+        await grantCredit(tx, { userId: order.userId, orderId: order.id, amount: amount - toPurchased, reason, bucket: "GRANTED" });
+      });
+    } else if (payment?.providerRef) {
+      await psp.refund(payment.providerRef, amount, reason);
+      const total = (payment.refundedAmount ?? 0) + amount;
+      await prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          refundedAmount: total,
+          status: total >= payment.capturedAmount ? "REFUNDED" : "PARTIALLY_REFUNDED",
+        },
+      });
+    }
 
     // Reverse the cashback that was paid on the refunded goods. Without this,
-    // order-and-refund is a way to mint credit.
-    const clawback = await clawbackCashback(orderId, amount).catch(() => null);
+    // order-and-refund is a way to mint credit. Not swallowed: a refund that
+    // leaves its cashback in place is the leak this exists to close.
+    const clawback = await clawbackCashback(orderId, amount);
 
     return { refunded: amount, asCredit, cashbackReversed: clawback?.reversed ?? 0 };
-  });
+  }));
 
-  /** Release a hold we will never capture — merchant rejection, no courier found. */
+  /** Release a hold we will never capture — no courier found, ops intervention. */
   app.post("/payments/void", { preHandler: app.requireService }, async (request) => {
     const { orderId } = z.object({ orderId: z.string() }).parse(request.body);
-
     const order = await prisma.order.findUnique({
       where: { id: orderId },
-      include: { payments: true },
+      select: { status: true, cancellationCharge: true },
     });
     if (!order) throw notFound("Order");
-
-    const payment = order.payments.find(
-      (p) => p.status === "AUTHORISED" || p.status === "REQUIRES_ACTION",
-    );
-    if (!payment) return { voided: false };
-
-    if (payment.providerRef) await psp.void(payment.providerRef);
-    await prisma.payment.update({ where: { id: payment.id }, data: { status: "FAILED" } });
-
-    // Credit spent on a voided order has to come back, or the customer has paid
-    // for nothing.
-    if (order.creditApplied > 0) {
-      await prisma.$transaction(async (tx) => {
-        await tx.creditEntry.create({
-          data: {
-            userId: order.userId,
-            orderId: order.id,
-            amount: order.creditApplied,
-            reason: "REFUND_CANCELLATION",
-          },
-        });
-        await tx.user.update({
-          where: { id: order.userId },
-          data: { creditBalance: { increment: order.creditApplied } },
-        });
-      });
+    // Only for an order that is already off the road. Unwinding a live or
+    // delivered order would hand back the credit that paid for it.
+    if (order.status !== "CANCELLED" && order.status !== "REJECTED") {
+      throw conflict("ORDER_NOT_CANCELLED", `Order is ${order.status}; cancel it before releasing funds.`);
     }
 
-    return { voided: true };
+    // A retry of the same unwind, with the charge fixed at cancellation.
+    const unwind = await releaseOrderFunds(orderId, order.cancellationCharge ?? 0);
+    return { voided: unwind.cardHoldReleased, creditRestored: unwind.creditRestored };
   });
 
   /** Compute what a cancellation costs, without performing it. */
@@ -323,19 +338,28 @@ export default async function paymentRoutes(app: FastifyInstance) {
     const { orderId } = z.object({ orderId: z.string() }).parse(request.params);
     const order = await prisma.order.findFirst({
       where: { id: orderId, userId: request.userId! },
+      include: { payments: true },
     });
     if (!order) throw notFound("Order");
 
-    const policy = cancellationPolicyFor(order.status as OrderStatus);
-    const goodsCharge = applyBps(order.itemsSubtotal + order.depositTotal, policy.goodsChargeBps);
-    const charge = goodsCharge + (policy.refundDeliveryFee ? 0 : order.deliveryFee + order.serviceFee);
+    const { policy, charge } = cancellationChargeFor(order);
+    const card = order.payments.find((p) => p.status === "AUTHORISED");
+    const plan = planUnwind({
+      charge,
+      cardAuthorised: card?.authorisedAmount ?? 0,
+      creditApplied: order.creditApplied,
+    });
 
     return {
       tier: policy.tier,
       customerMayCancel: policy.customerMayCancel,
       explanationKey: policy.explanationKey,
       charge,
-      refund: Math.max(0, order.grandTotal - charge),
+      // Said separately because they go to different places: card money is
+      // released back to the card, credit back to the wallet.
+      cardHoldReleased: plan.cardReleased,
+      chargedToCard: plan.capturedFromCard,
+      creditRestored: plan.creditRestored,
     };
   });
 

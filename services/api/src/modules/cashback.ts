@@ -2,7 +2,10 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, notFound } from "../lib/errors.js";
+import { grantCredit, debitCredit } from "../lib/ledger.js";
+import { liveSubscription } from "../lib/subscription-state.js";
 import {
+  subscription as subs,
   calculateCashback, clawbackAmount, cashbackExpiryFrom, displayRateBps,
   TIER_CASHBACK_BPS, CASHBACK_CAP_PER_ORDER,
   type CashbackCampaign, type LoyaltyTier,
@@ -136,16 +139,29 @@ export async function awardCashback(orderId: string) {
   const tier = await tierFor(order.userId);
   const campaigns = await activeCampaigns(order.merchantId);
 
-  const result = calculateCashback({
+  // The Plus boost is judged at placement, not delivery: an order placed while
+  // subscribed earns the boost even if the subscription lapsed before the
+  // courier arrived, and one placed before subscribing does not.
+  const live = await liveSubscription(order.userId, order.createdAt);
+  const boostBps = subs.benefitsFor(live?.plan ?? null).cashbackBoostBps;
+
+  const input = {
     itemsSubtotal: order.itemsSubtotal,
     discountTotal: order.discountTotal,
     creditApplied: order.creditApplied,
     depositTotal: order.depositTotal,
     tipAmount: order.tipAmount,
     tier,
-    campaigns,
     merchantId: order.merchantId,
-  });
+  };
+  // The boost rides as a campaign so it shares the overall rate ceiling and the
+  // per-order cap; it is never stacked on top of them.
+  const boost: CashbackCampaign[] = boostBps > 0
+    ? [{ id: "plus-boost", label: "Liefero Plus", bonusBps: boostBps, merchantId: null, fundedBy: "PLATFORM" }]
+    : [];
+  const result = calculateCashback({ ...input, campaigns: [...campaigns, ...boost] });
+  const withoutBoost = boostBps > 0 ? calculateCashback({ ...input, campaigns }).amount : result.amount;
+  const boostAmount = Math.max(0, result.amount - withoutBoost);
 
   if (result.amount <= 0) return null;
 
@@ -156,30 +172,25 @@ export async function awardCashback(orderId: string) {
       data: {
         userId: order.userId,
         orderId: order.id,
-        campaignId: result.appliedCampaigns[0]?.id ?? null,
+        campaignId: campaigns.find((c) => result.appliedCampaigns.some((a) => a.id === c.id))?.id ?? null,
         amount: result.amount,
+        boostAmount,
         eligibleBase: result.eligibleBase,
         effectiveBps: result.effectiveBps,
         expiresAt,
       },
     });
-    await tx.creditEntry.create({
-      data: {
-        userId: order.userId,
-        orderId: order.id,
-        amount: result.amount,
-        reason: "CASHBACK",
-        note: `${(result.effectiveBps / 100).toFixed(1)}% Cashback`,
-        expiresAt,
-      },
-    });
-    await tx.user.update({
-      where: { id: order.userId },
-      data: { creditBalance: { increment: result.amount } },
+    await grantCredit(tx, {
+      userId: order.userId,
+      orderId: order.id,
+      amount: result.amount,
+      reason: "CASHBACK",
+      note: `${(result.effectiveBps / 100).toFixed(1)}% Cashback`,
+      expiresAt,
     });
   });
 
-  return { amount: result.amount, effectiveBps: result.effectiveBps, expiresAt };
+  return { amount: result.amount, boostAmount, effectiveBps: result.effectiveBps, expiresAt };
 }
 
 /**
@@ -208,18 +219,13 @@ export async function clawbackCashback(orderId: string, refundedGoods: number) {
       where: { id: award.id },
       data: { clawedBack: { increment: reverse } },
     });
-    await tx.creditEntry.create({
-      data: {
-        userId: award.userId,
-        orderId,
-        amount: -reverse,
-        reason: "CASHBACK_CLAWBACK",
-        note: "Cashback zurückgebucht (Erstattung)",
-      },
-    });
-    await tx.user.update({
-      where: { id: award.userId },
-      data: { creditBalance: { decrement: reverse } },
+    await debitCredit(tx, {
+      userId: award.userId,
+      orderId,
+      amount: reverse,
+      reason: "CASHBACK_CLAWBACK",
+      bucket: "GRANTED",
+      note: "Cashback zurückgebucht (Erstattung)",
     });
   });
 

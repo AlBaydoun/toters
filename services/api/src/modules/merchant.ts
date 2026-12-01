@@ -3,6 +3,9 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, forbidden, notFound } from "../lib/errors.js";
 import { assertTransition, applyBps, type OrderStatus } from "@liefero/shared";
+import { emit } from "../lib/outbox.js";
+import { correlationId } from "../lib/observability.js";
+import { releaseOrderFunds } from "../lib/settlement.js";
 
 /**
  * The merchant console's API.
@@ -151,10 +154,13 @@ export default async function merchantRoutes(app: FastifyInstance) {
     assertTransition(order.status as OrderStatus, "REJECTED", "MERCHANT");
 
     await prisma.$transaction(async (tx) => {
-      await tx.order.update({
-        where: { id },
-        data: { status: "REJECTED", cancellationReason: reason, cancelledAt: new Date() },
+      // Conditional, so a reject racing the customer's own cancel cannot unwind
+      // the same order twice under two different charges.
+      const moved = await tx.order.updateMany({
+        where: { id, status: order.status },
+        data: { status: "REJECTED", cancellationReason: reason, cancelledAt: new Date(), cancellationCharge: 0 },
       });
+      if (moved.count !== 1) throw badRequest("ORDER_CHANGED", "This order changed in the meantime.");
       await tx.orderEvent.create({
         data: {
           orderId: id,
@@ -164,22 +170,20 @@ export default async function merchantRoutes(app: FastifyInstance) {
           metadata: { reason },
         },
       });
-      // The customer paid nothing and gets their credit back — a rejection is
-      // never the customer's fault.
-      if (order.creditApplied > 0) {
-        await tx.creditEntry.create({
-          data: {
-            userId: order.userId,
-            orderId: id,
-            amount: order.creditApplied,
-            reason: "REFUND_CANCELLATION",
-          },
-        });
-        await tx.user.update({
-          where: { id: order.userId },
-          data: { creditBalance: { increment: order.creditApplied } },
-        });
-      }
+      // A rejection is never the customer's fault: nothing is owed, the hold
+      // is released and all spent credit returns to the bucket it came from.
+      // Queued here so it happens even if the eager run below fails.
+      await emit(tx, "order.rejected", { charge: 0, reason }, {
+        aggregate: "order",
+        aggregateId: id,
+        correlationId: correlationId(),
+        actorType: "MERCHANT",
+        actorId: request.userId ?? null,
+      });
+    });
+
+    await releaseOrderFunds(id, 0).catch((err) => {
+      request.log.warn({ err, orderId: id }, "eager unwind failed; outbox will retry");
     });
 
     return { status: "REJECTED", reason };

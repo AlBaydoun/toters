@@ -74,6 +74,9 @@ export default async function butlerRoutes(app: FastifyInstance) {
       depositTotal: 0,
       discountTotal: 0,
       tipAmount: body.tipAmount,
+      // The errand is Liefero's own service; the goods are bought on the
+      // customer's behalf and passed through at cost.
+      deliveryTreatment: "SEPARATE_SUPPLY",
     });
 
     const order = await prisma.order.create({

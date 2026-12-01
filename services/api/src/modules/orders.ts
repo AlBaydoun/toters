@@ -16,6 +16,10 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { fetchRoute, straightLine } from "../lib/routing.js";
 import { mediaStorage } from "../lib/media.js";
+import { releaseOrderFunds, cancellationChargeFor } from "../lib/settlement.js";
+import { createPsp } from "../lib/psp.js";
+
+const psp = createPsp();
 
 export default async function orderRoutes(app: FastifyInstance) {
   app.get("/orders", { preHandler: app.requireAuth }, async (request) => {
@@ -161,32 +165,16 @@ export default async function orderRoutes(app: FastifyInstance) {
       });
     }
 
-    const goodsCharge = applyBps(order.itemsSubtotal + order.depositTotal, policy.goodsChargeBps);
-    const deliveryCharge = policy.refundDeliveryFee ? 0 : order.deliveryFee + order.serviceFee;
-    const charge = goodsCharge + deliveryCharge;
+    const { charge } = cancellationChargeFor(order);
 
-    const updated = await prisma.$transaction(async (tx) => {
-      assertTransition(order.status as OrderStatus, "CANCELLED", "CUSTOMER");
+    assertTransition(order.status as OrderStatus, "CANCELLED", "CUSTOMER");
 
-      // Refunds go back as platform credit, which is also what keeps the
-      // customer in the funnel after a bad experience.
-      const refund = Math.max(0, order.grandTotal - charge);
-      if (refund > 0) {
-        await tx.creditEntry.create({
-          data: { userId: order.userId, orderId: order.id, amount: refund, reason: "REFUND_CANCELLATION" },
-        });
-        await tx.user.update({
-          where: { id: order.userId },
-          data: { creditBalance: { increment: refund } },
-        });
-      }
-
-      await tx.orderEvent.create({
-        data: { orderId: order.id, status: "CANCELLED", actorType: "CUSTOMER", actorId: request.userId!, metadata: { charge, refund } },
-      });
-
-      return tx.order.update({
-        where: { id: order.id },
+    await prisma.$transaction(async (tx) => {
+      // Conditional on the status we priced against. Two taps on "cancel", or a
+      // cancel racing the merchant's accept, must not both succeed — and a
+      // cancel that lands after the order moved tiers must be re-priced.
+      const moved = await tx.order.updateMany({
+        where: { id: order.id, status: order.status },
         data: {
           status: "CANCELLED",
           cancelledAt: new Date(),
@@ -194,9 +182,41 @@ export default async function orderRoutes(app: FastifyInstance) {
           cancellationCharge: charge,
         },
       });
+      if (moved.count !== 1) {
+        throw badRequest("ORDER_CHANGED", "This order changed while you were cancelling it. Please try again.");
+      }
+
+      await tx.orderEvent.create({
+        data: { orderId: order.id, status: "CANCELLED", actorType: "CUSTOMER", actorId: request.userId!, metadata: { charge } },
+      });
+
+      // Queued in the same transaction as the status change, so a cancelled
+      // order always has its money unwound even if the eager run below fails.
+      await emit(tx, "order.cancelled", { charge }, {
+        aggregate: "order",
+        aggregateId: order.id,
+        correlationId: correlationId(),
+        actorType: "CUSTOMER",
+        actorId: request.userId!,
+      });
     });
 
-    return { status: updated.status, charged: charge, refundedAsCredit: Math.max(0, order.grandTotal - charge) };
+    // Eager run so the response can say exactly what happened to the money. The
+    // outbox handler is the guarantee; this is the fast path.
+    const unwind = await releaseOrderFunds(order.id, charge).catch((err) => {
+      request.log.warn({ err, orderId: order.id }, "eager unwind failed; outbox will retry");
+      return null;
+    });
+
+    return {
+      status: "CANCELLED",
+      charged: charge,
+      // Card money goes back to the card, never into the wallet.
+      cardHoldReleased: unwind?.cardHoldReleased ?? null,
+      capturedFromCard: unwind?.capturedFromCard ?? null,
+      creditRestored: unwind?.creditRestored ?? null,
+      settlementPending: unwind == null,
+    };
   });
 
   /**
@@ -235,21 +255,40 @@ export default async function orderRoutes(app: FastifyInstance) {
       DELIVERED: { deliveredAt: new Date() },
     };
 
+    const unwinds = to === "REJECTED";
+
     const updated = await prisma.$transaction(async (tx) => {
       await tx.orderEvent.create({
         data: { orderId: order.id, status: to, actorType, actorId: request.userId ?? null },
       });
-      return tx.order.update({
+      const next = await tx.order.update({
         where: { id: order.id },
-        data: { status: to, ...(timestamps[to] ?? {}) },
+        data: {
+          status: to,
+          ...(timestamps[to] ?? {}),
+          ...(unwinds ? { cancelledAt: new Date(), cancellationCharge: 0 } : {}),
+        },
       });
+      // Not the customer's doing, so nothing is owed: the whole hold is
+      // released and all spent credit comes back.
+      if (unwinds) {
+        await emit(tx, "order.rejected", { charge: 0 }, {
+          aggregate: "order",
+          aggregateId: order.id,
+          correlationId: correlationId(),
+          actorType,
+          actorId: request.userId ?? null,
+        });
+      }
+      return next;
     });
 
-    // A merchant rejection leaves an authorisation we will never capture.
-    // Releasing it promptly matters: a stale hold on a customer's card is the
-    // kind of thing that ends the relationship.
-    if (to === "REJECTED") {
-      await releaseAuthorisation(order.id);
+    // A stale hold on a customer's card is the kind of thing that ends the
+    // relationship, so release it now rather than when the outbox gets to it.
+    if (unwinds) {
+      await releaseOrderFunds(order.id, 0).catch((err) => {
+        request.log.warn({ err, orderId: order.id }, "eager unwind failed; outbox will retry");
+      });
     }
 
     // Delivery is where the money actually moves. These run after the status
@@ -320,6 +359,19 @@ export default async function orderRoutes(app: FastifyInstance) {
             metadata: { kind: "AGE_CHECK_FAILED" },
           },
         });
+        // This path cancelled the order and never touched the money: the full
+        // hold stayed on the card and spent credit was simply lost.
+        await emit(tx, "order.cancelled", { charge, reason: "AGE_VERIFICATION_FAILED" }, {
+          aggregate: "order",
+          aggregateId: id,
+          correlationId: correlationId(),
+          actorType: "COURIER",
+          actorId: request.userId ?? null,
+        });
+      });
+
+      await releaseOrderFunds(id, charge).catch((err) => {
+        request.log.warn({ err, orderId: id }, "eager unwind failed; outbox will retry");
       });
 
       return { verified: false, orderCancelled: true, charged: charge };
@@ -380,6 +432,13 @@ async function settleDelivery(orderId: string, actorId: string | null) {
     if (order.grandTotal > payment.authorisedAmount) {
       result.requiresNewAuthorisation = true;
     } else {
+      // The PSP first. This used to mark the payment CAPTURED in the database
+      // and never tell the PSP, so the hold simply expired and the order was
+      // never paid for. The idempotency key makes a retried settlement replay
+      // the capture instead of attempting a second one.
+      if (payment.providerRef) {
+        await psp.capture(payment.providerRef, order.grandTotal, payment.authorisedAmount, `delivery-capture-${payment.id}`);
+      }
       await prisma.payment.update({
         where: { id: payment.id },
         data: { status: "CAPTURED", capturedAmount: order.grandTotal, capturedAt: new Date() },
@@ -461,38 +520,6 @@ async function settleDelivery(orderId: string, actorId: string | null) {
   });
 
   return result;
-}
-
-/** Release a hold on an order that will never be fulfilled. */
-async function releaseAuthorisation(orderId: string) {
-  const order = await prisma.order.findUniqueOrThrow({
-    where: { id: orderId },
-    include: { payments: true },
-  });
-
-  const payment = order.payments.find(
-    (p) => p.status === "AUTHORISED" || p.status === "REQUIRES_ACTION",
-  );
-  if (payment) {
-    await prisma.payment.update({ where: { id: payment.id }, data: { status: "FAILED" } });
-  }
-
-  if (order.creditApplied > 0) {
-    await prisma.$transaction(async (tx) => {
-      await tx.creditEntry.create({
-        data: {
-          userId: order.userId,
-          orderId,
-          amount: order.creditApplied,
-          reason: "REFUND_CANCELLATION",
-        },
-      });
-      await tx.user.update({
-        where: { id: order.userId },
-        data: { creditBalance: { increment: order.creditApplied } },
-      });
-    });
-  }
 }
 
 /** Initial bearing from one point to another, in degrees clockwise from north. */

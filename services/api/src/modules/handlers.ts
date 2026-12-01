@@ -4,6 +4,7 @@ import { observe, increment } from "../lib/observability.js";
 import { awardOrderRewards } from "./loyalty.js";
 import { awardCashback } from "./cashback.js";
 import { trainEta, recordPrep, predictPrep } from "../lib/intelligence.js";
+import { releaseOrderFunds } from "../lib/settlement.js";
 import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
 
 /**
@@ -32,6 +33,20 @@ export function registerHandlers(): void {
 
     const result = await awardOrderRewards(ctx.aggregateId);
     if (result) observe("loyalty.points_awarded", result.pointsAwarded);
+  });
+
+  /**
+   * Unwind the money on an order that will not be fulfilled.
+   *
+   * The request path runs this eagerly; this handler is what makes it certain.
+   * It was queued in the same transaction as the status change, so there is no
+   * window in which an order is cancelled but its card hold and credit are
+   * forgotten. releaseOrderFunds is idempotent, so the double run is harmless.
+   */
+  on("settlement.release", ["order.cancelled", "order.rejected"], async (payload, ctx) => {
+    const charge = Number((payload as { charge?: unknown }).charge ?? 0);
+    const unwind = await releaseOrderFunds(ctx.aggregateId, Number.isFinite(charge) ? charge : 0);
+    if (unwind.uncollected > 0) observe("settlement.uncollected_cents", unwind.uncollected);
   });
 
   /** Cashback. Idempotent via the unique constraint on CashbackAward.orderId. */

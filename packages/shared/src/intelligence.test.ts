@@ -380,3 +380,120 @@ test("fairness can tilt a close call but never turn a bad route into a good one"
   );
   assert.equal(clear.assignments[0]?.courierId, "near");
 });
+
+// ---------------------------------------------------------------------------
+// Multi-store: several pickups, one drop-off
+// ---------------------------------------------------------------------------
+
+function twoShopOrder(id: string, groceryKm: number, restaurantKm: number, dropKm: number): NewOrder {
+  return {
+    orderId: id,
+    pickup: P(groceryKm),
+    dropoff: P(dropKm),
+    readyAt: T0,
+    pickups: [
+      { key: "grocery", location: P(groceryKm), readyAt: T0, ambient: true },
+      { key: "restaurant", location: P(restaurantKm), readyAt: T0, ambient: false },
+    ],
+  };
+}
+
+test("a two-shop order collects both before the single drop-off", () => {
+  const result = cheapestInsertion(emptyRoute(0), twoShopOrder("m", 1, 2, 5), opts);
+  assert.ok(result.feasible);
+  if (!result.feasible) return;
+  const kinds = result.sequence.map((s) => `${s.kind}:${s.pickupKey ?? "-"}`);
+  assert.deepEqual(kinds, ["PICKUP:grocery", "PICKUP:restaurant", "DROPOFF:-"]);
+});
+
+test("a drop-off before every shop has been collected is a precedence violation", () => {
+  const stops: Stop[] = [
+    { orderId: "m", kind: "PICKUP", location: P(1), readyAt: T0, pickupKey: "a", ambient: true },
+    { orderId: "m", kind: "DROPOFF", location: P(5) },
+    { orderId: "m", kind: "PICKUP", location: P(2), readyAt: T0, pickupKey: "b", ambient: false },
+  ];
+  const sim = simulate(P(0), T0, stops, new Map([["m", { orderId: "m" }]]), opts);
+  assert.equal(sim.feasible, false);
+  assert.equal(sim.violation, "PRECEDENCE");
+});
+
+test("ambient goods may ride longer than hot food on the same run", () => {
+  // Groceries at km 0, restaurant 30 km on, drop-off just past it: the groceries
+  // ride ~31 minutes, the hot food ~1.
+  const order = twoShopOrder("m", 0, 30, 31);
+  const limits = { ...opts, maxRideSeconds: 25 * 60, maxAmbientRideSeconds: 45 * 60 };
+
+  const ambient = cheapestInsertion(emptyRoute(0), order, limits);
+  assert.ok(ambient.feasible, "31 minutes is within the ambient limit");
+
+  // The same run with the groceries treated as hot food breaches the 25-minute limit.
+  const hot = cheapestInsertion(
+    emptyRoute(0),
+    { ...order, pickups: order.pickups!.map((p) => ({ ...p, ambient: false })) },
+    limits,
+  );
+  assert.equal(hot.feasible, false);
+});
+
+test("multi-pickup insertion matches exhaustive search over every interleaving", () => {
+  const rand = rng(1234);
+
+  for (let trial = 0; trial < 40; trial++) {
+    const existing: Stop[] = [
+      { orderId: "o0", kind: "PICKUP", location: P(Math.round(rand() * 20 - 10)), readyAt: T0 },
+      { orderId: "o0", kind: "DROPOFF", location: P(Math.round(rand() * 20 - 10)) },
+    ];
+    const route: CourierRoute = { position: P(0), now: T0, stops: existing, orders: [{ orderId: "o0" }] };
+    const order = twoShopOrder(
+      "new",
+      Math.round(rand() * 20 - 10),
+      Math.round(rand() * 20 - 10),
+      Math.round(rand() * 20 - 10),
+    );
+    const loose = { ...opts, maxRideSeconds: 10_000, maxAmbientRideSeconds: 10_000 };
+    const fast = cheapestInsertion(route, order, loose);
+
+    // Reference: place the three new stops at every combination of positions.
+    const newStops: Stop[] = [
+      { orderId: "new", kind: "PICKUP", location: order.pickups![0]!.location, readyAt: T0, pickupKey: "grocery", ambient: true },
+      { orderId: "new", kind: "PICKUP", location: order.pickups![1]!.location, readyAt: T0, pickupKey: "restaurant", ambient: false },
+      { orderId: "new", kind: "DROPOFF", location: order.dropoff },
+    ];
+    const orders = new Map([["o0", { orderId: "o0" }], ["new", { orderId: "new" }]]);
+    const base = simulate(P(0), T0, existing, new Map([["o0", { orderId: "o0" }]]), loose);
+    let bestCost = Number.POSITIVE_INFINITY;
+    const L = existing.length;
+    for (let a = 0; a <= L; a++) {
+      for (let b = a; b <= L; b++) {
+        for (let c = b; c <= L; c++) {
+          const seq: Stop[] = [];
+          const at = [a, b, c];
+          let k = 0;
+          for (let i = 0; i <= L; i++) {
+            while (k < 3 && at[k] === i) seq.push(newStops[k++]!);
+            if (i < L) seq.push(existing[i]!);
+          }
+          const sim = simulate(P(0), T0, seq, orders, loose);
+          if (!sim.feasible) continue;
+          const delay = Math.max(0, sim.dropoffAt.get("o0")! - base.dropoffAt.get("o0")!) / 1000;
+          bestCost = Math.min(bestCost, (sim.endsAt - base.endsAt) / 1000 + loose.delayWeight * delay);
+        }
+      }
+    }
+
+    assert.ok(fast.feasible, `trial ${trial}`);
+    if (!fast.feasible) continue;
+    assert.ok(Math.abs(fast.cost - bestCost) < 1e-6, `trial ${trial}: ${fast.cost} vs ${bestCost}`);
+  }
+});
+
+test("a two-shop order is one job: both halves go to the same courier", () => {
+  const plan = planDispatch(
+    [{ ...twoShopOrder("m", 1, 2, 4), requiresAgeCheck: false }],
+    [courier("X", 0), courier("Y", 3)],
+    dispatchOpts,
+  );
+  assert.equal(plan.assignments.length, 1);
+  const pickups = plan.assignments[0]!.sequence.filter((s) => s.kind === "PICKUP");
+  assert.equal(pickups.length, 2, "both shops on the one courier's route");
+});
