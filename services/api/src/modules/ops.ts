@@ -14,7 +14,7 @@ import { notFound } from "../lib/errors.js";
  * and nothing else in the system will tell you.
  */
 export default async function opsRoutes(app: FastifyInstance) {
-  const admin = { preHandler: app.requireActor("ADMIN") };
+  const admin = { preHandler: app.requireAdmin("OPS") };
 
   app.get("/ops/health", admin, async () => {
     const [outbox, parkedSample] = await Promise.all([

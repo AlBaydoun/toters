@@ -7,6 +7,7 @@ import { trainEta, recordPrep, predictPrep } from "../lib/intelligence.js";
 import { releaseOrderFunds } from "../lib/settlement.js";
 import { qualifyReferral } from "./referrals.js";
 import { registerEmailHandlers } from "./emails.js";
+import { registerNotificationHandlers } from "./notifications.js";
 import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
 
 /**
@@ -24,6 +25,7 @@ import type { OrderDeliveredPayload, etaModel } from "@liefero/shared";
  */
 export function registerHandlers(): void {
   registerEmailHandlers();
+  registerNotificationHandlers();
 
   /**
    * Loyalty points. Idempotent via awardOrderRewards' own check that the order

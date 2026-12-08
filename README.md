@@ -57,12 +57,13 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 180 shared + 30 API unit tests
+npm test                           # 180 shared + 33 API unit tests
 npm run typecheck                  # API, customer app, courier app, merchant console
 
-# Integration tests against a real PostGIS (34 tests: SQL, money, subscriptions,
+# Integration tests against a real PostGIS (44 tests: SQL, money, subscriptions,
 # referrals, recurring, group and multi-store orders, search, recommendations,
-# cards, delivery instructions, issue reports, receipts, onboarding)
+# cards, delivery instructions, issue reports, receipts, onboarding, staff
+# accounts, push, sign-in codes)
 export DATABASE_URL=postgresql://liefero:liefero@localhost:5432/liefero?schema=public
 npm run migrate:deploy -w @liefero/api
 NODE_ENV=test JWT_ACCESS_SECRET=dev-access-secret JWT_REFRESH_SECRET=dev-refresh-secret \
@@ -180,6 +181,22 @@ their contract is signed.
 **Cards and delivery instructions** — remove a card or change the default;
 add "leave at the door", "don't ring" and a note to each order.
 
+**Admin console** (`apps/admin`) — for Liefero staff: the problem-report queue
+(with the customer's photos), shop and courier applications, shop verification,
+courier activation, team management and the audit log. Sign-in needs a password
+and an authenticator-app code. Create the first owner with:
+
+```bash
+npm run admin:create -w @liefero/api -- you@liefero.de "Your Name" OWNER
+```
+
+which prints a one-time setup link for setting the password and enrolling the
+authenticator app.
+
+**Push notifications** — order accepted, on its way, delivered; support
+answers; recurring-order reminders; chat messages; and, for couriers, new job
+offers while the app is in the background. Sent through Expo's push service.
+
 ### Payments: what "built" means here
 
 The flow is complete and tested — authorise at placement, capture at delivery,
@@ -230,10 +247,21 @@ Building the Toters-parity features surfaced four more:
   wrong, because the error handler did not recognise validation errors.
 - **The GDPR retention sweep was never scheduled.**
 
+Finishing the remaining items surfaced more:
+
+- **Sign-in codes were never sent.** They were stored and logged in
+  development, but no SMS or email went out, so nobody could sign in. The
+  request endpoint also had no per-number limit.
+- **The customer app had no sign-in screen, no store menu and no address
+  picker.** Discover navigated to screens that did not exist, and nothing
+  led to checkout, so an order could not be placed from the app.
+- **Throttled requests returned 500**: the error handler turned every status
+  it did not recognise, including the rate limiter's 429, into a server error.
+- **There was no way for staff to sign in.** Admin endpoints were reachable
+  only with hand-made tokens.
+
 ## Not built
 
-- Push notifications (chat currently relies on a WebSocket plus a poll fallback,
-  so a backgrounded app won't alert)
 - Voice calling — chat covers the need; a bridged-number call path is not built
 - Media storage is in-memory (`MemoryStorage`); swap in an S3-compatible
   EU-region bucket before any real use
@@ -243,12 +271,12 @@ Building the Toters-parity features surfaced four more:
   unwind never has to return several people's credit at once.
 - Store-side partial rejection in a multi-store basket: either shop rejecting
   cancels the whole order
-- Push notifications for the emailed events. Email goes through Brevo (EU) and
-  has not been tried against a live Brevo account yet; without an API key it is
-  kept in memory.
-- Photos on problem reports are accepted by the API but the app has no upload
-  step for them yet.
-- Staff review (support queue, applications) is API-only; there is no admin UI.
+- Live provider accounts. Email (Brevo), SMS (seven.io) and push (Expo) are
+  written against each provider's documented API but none has been run
+  against a live account. Without keys they keep messages in memory, which is
+  what the tests check. Push also needs an Expo project id (`eas init`).
+- The legal entity details printed on Liefero's own invoices are placeholders
+  (`LEGAL_ENTITY_*`) until the company exists.
 
 ## Legal note
 

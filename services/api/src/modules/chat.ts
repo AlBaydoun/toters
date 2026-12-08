@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { notify } from "../lib/push.js";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, forbidden, notFound } from "../lib/errors.js";
 import { assertOrderActor } from "../plugins/auth.js";
@@ -144,6 +145,19 @@ export default async function chatRoutes(app: FastifyInstance) {
 
     const serialised = await serialiseMessage(message);
     broadcast(conversation.id, { type: "message", message: serialised });
+
+    // The other side may have the app in the background. The push names who
+    // wrote, never what: chat can contain door codes and phone-adjacent detail.
+    const recipient = sender === "COURIER"
+      ? { type: "CUSTOMER" as const, id: order.userId, title: "Nachricht von deinem Kurier" }
+      : order.courierId ? { type: "COURIER" as const, id: order.courierId, title: "Nachricht vom Kunden" } : null;
+    if (recipient) {
+      void notify(recipient.type, recipient.id, {
+        title: recipient.title,
+        body: message.kind === "IMAGE" ? "Hat ein Foto geschickt." : "Tippe, um sie zu lesen.",
+        data: { screen: "Chat", orderId },
+      });
+    }
 
     reply.code(201);
     return serialised;

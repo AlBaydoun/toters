@@ -626,3 +626,8 @@ export interface IssueSummary {
   remedy: string; claimedAmount: number; refundedAmount: number; respondBy: string;
   resolvedAt: string | null; resolutionNote: string | null;
 }
+
+/** Register this device for push notifications (transactional only). */
+export function registerPushToken(token: string, platform: "ios" | "android") {
+  return request<void>("/me/push-tokens", { method: "POST", body: JSON.stringify({ token, platform }) });
+}

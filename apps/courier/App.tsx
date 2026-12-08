@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { NavigationContainer } from "@react-navigation/native";
+import { NavigationContainer, createNavigationContainerRef } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { StatusBar } from "expo-status-bar";
 import { loadSession } from "./src/lib/api";
 import type { RootStackParamList } from "./src/lib/navigation";
+import { onNotificationTap, registerForPush } from "./src/lib/push";
 import { ShiftScreen } from "./src/screens/ShiftScreen";
 import { OfferScreen } from "./src/screens/OfferScreen";
 import { DeliveryScreen } from "./src/screens/DeliveryScreen";
@@ -14,19 +15,33 @@ import { LoginScreen } from "./src/screens/LoginScreen";
 import { ApplyScreen } from "./src/screens/ApplyScreen";
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+const navigation = createNavigationContainerRef<RootStackParamList>();
+
+function openFromNotification(data: Record<string, string>) {
+  if (!navigation.isReady()) return;
+  if (data.screen === "Offer" && data.assignmentId && data.orderId) {
+    navigation.navigate("Offer", { assignmentId: data.assignmentId, orderId: data.orderId });
+  } else if (data.screen === "Chat" && data.orderId) {
+    navigation.navigate("Chat", { orderId: data.orderId });
+  }
+}
 
 export default function App() {
   const [ready, setReady] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
   useEffect(() => {
     void loadSession()
-      .then((token) => setSignedIn(Boolean(token)))
+      .then(async (token) => {
+        setSignedIn(Boolean(token));
+        if (token) await registerForPush(false).catch(() => undefined);
+      })
       .finally(() => setReady(true));
+    return onNotificationTap(openFromNotification);
   }, []);
   if (!ready) return null;
 
   return (
-    <NavigationContainer>
+    <NavigationContainer ref={navigation}>
       <StatusBar style="light" />
       <Stack.Navigator
         initialRouteName={signedIn ? "Shift" : "Login"}

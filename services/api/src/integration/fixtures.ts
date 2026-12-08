@@ -115,3 +115,21 @@ export async function balances(userId: string) {
     select: { creditBalance: true, purchasedBalance: true, grantedBalance: true },
   });
 }
+
+/**
+ * A fully set-up staff account (password and second factor enrolled) and a
+ * token for it. Staff tokens are checked against the account on every
+ * request, so a hand-made token for a non-existent admin no longer works.
+ */
+export async function createAdmin(app: App, role: "OWNER" | "OPS" | "SUPPORT" = "OWNER") {
+  const admin = await prisma.adminUser.create({
+    data: {
+      email: `admin-${role.toLowerCase()}-${Date.now().toString(36)}-${++seq}@example.invalid`,
+      name: `Test ${role}`,
+      role,
+      passwordHash: "!",
+      totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    },
+  });
+  return { id: admin.id, token: app.jwt.sign({ sub: admin.id, actor: "ADMIN" }) };
+}

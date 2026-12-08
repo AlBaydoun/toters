@@ -325,6 +325,9 @@ export default async function orderRoutes(app: FastifyInstance) {
       await tx.orderEvent.create({
         data: { orderId: id, status: "OUT_FOR_DELIVERY", actorType: "COURIER", actorId: request.userId ?? null },
       });
+      await emit(tx, "order.picked_up", {}, {
+        aggregate: "order", aggregateId: id, correlationId: correlationId(), actorType: "COURIER", actorId: request.userId ?? null,
+      });
       return { status: "OUT_FOR_DELIVERY", remainingPickups: 0 };
     });
   });
@@ -387,6 +390,13 @@ export default async function orderRoutes(app: FastifyInstance) {
           ...(unwinds ? { cancelledAt: new Date(), cancellationCharge: 0 } : {}),
         },
       });
+      // Progress the customer is told about (push).
+      const progress = to === "PREPARING" ? "order.accepted" : to === "OUT_FOR_DELIVERY" ? "order.picked_up" : null;
+      if (progress) {
+        await emit(tx, progress, {}, {
+          aggregate: "order", aggregateId: order.id, correlationId: correlationId(), actorType, actorId: request.userId ?? null,
+        });
+      }
       // Not the customer's doing, so nothing is owed: the whole hold is
       // released and all spent credit comes back.
       if (unwinds) {

@@ -17,9 +17,14 @@ function takeSetupToken(): string | null {
 
 type Tab = "queue" | "menu" | "statement";
 
+// Read once, at load. Reading it inside a state initialiser broke in React's
+// development mode, which runs initialisers twice: the first run cleared the
+// token from the URL, the second found nothing.
+const initialSetupToken = takeSetupToken();
+
 export default function App() {
   const [signedIn, setSignedIn] = useState(isSignedIn());
-  const [setupToken, setSetupToken] = useState<string | null>(() => takeSetupToken());
+  const [setupToken, setSetupToken] = useState<string | null>(initialSetupToken);
   const [applying, setApplying] = useState(() => window.location.pathname.endsWith("/partner-werden"));
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("queue");

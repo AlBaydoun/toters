@@ -16,8 +16,12 @@ declare module "fastify" {
     merchantId?: string;
     /** Set for COURIER tokens. */
     courierId?: string;
+    /** Set for ADMIN requests once requireAdmin has checked the account. */
+    adminRole?: AdminRole;
   }
 }
+
+export type AdminRole = "OWNER" | "OPS" | "SUPPORT";
 
 interface TokenPayload {
   sub: string;
@@ -41,6 +45,16 @@ export default fp(async (app: FastifyInstance) => {
     } catch {
       throw unauthorized();
     }
+    // Staff tokens are checked against the account on every request, on every
+    // route — including those shared with other roles — so a disabled staff
+    // member is locked out at once, not when their token runs out.
+    if (payload.actor === "ADMIN") {
+      const admin = await prisma.adminUser.findUnique({
+        where: { id: payload.sub },
+        select: { disabledAt: true, totpSecret: true },
+      });
+      if (!admin || admin.disabledAt || !admin.totpSecret) throw unauthorized();
+    }
     request.userId = payload.sub;
     request.actorType = payload.actor;
     request.merchantId = payload.merchantId;
@@ -54,6 +68,28 @@ export default fp(async (app: FastifyInstance) => {
       if (!request.actorType || !allowed.includes(request.actorType)) {
         throw forbidden(`This endpoint requires one of: ${allowed.join(", ")}.`);
       }
+    };
+  });
+
+  /**
+   * Staff routes, by role. OWNER may do anything. The account is re-read on
+   * every request rather than trusted from the token, so disabling someone or
+   * changing their role takes effect at once — not when a token expires.
+   */
+  app.decorate("requireAdmin", (...allowed: AdminRole[]) => {
+    return async (request: FastifyRequest) => {
+      await app.requireAuth(request);
+      if (request.actorType !== "ADMIN") throw forbidden("Staff only.");
+      const admin = await prisma.adminUser.findUnique({
+        where: { id: request.userId! },
+        select: { role: true, disabledAt: true, totpSecret: true },
+      });
+      // No second factor enrolled means the account was never fully set up.
+      if (!admin || admin.disabledAt || !admin.totpSecret) throw unauthorized("Staff account not active.");
+      if (admin.role !== "OWNER" && !allowed.includes(admin.role)) {
+        throw forbidden(`This needs one of these roles: ${["OWNER", ...allowed].join(", ")}.`);
+      }
+      request.adminRole = admin.role;
     };
   });
 

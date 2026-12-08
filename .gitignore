@@ -9,3 +9,4 @@ dist-test/
 dist/
 node_modules/
 services/api/prisma/dev.db
+*.tsbuildinfo

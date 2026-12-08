@@ -10,6 +10,7 @@ import { correlationId } from "../lib/observability.js";
 import { env } from "../lib/env.js";
 import { esc, sendOnce } from "../lib/mailer.js";
 import { zoneForPoint } from "../lib/geo.js";
+import * as totp from "../lib/totp.js";
 
 /**
  * Shops and couriers applying to join, and the path from an approved
@@ -68,9 +69,12 @@ const courierApplication = z.object({
 });
 
 export default async function onboardingRoutes(app: FastifyInstance) {
-  const admin = { preHandler: app.requireActor("ADMIN") };
+  const admin = { preHandler: app.requireAdmin("OPS") };
   // Public forms: a tighter limit than the API default, per address.
   const publicForm = { config: { rateLimit: { max: 5, timeWindow: "10 minutes" } } };
+  // Setting up an account may take a few tries (a mistyped code); still far
+  // too few for guessing a 256-bit link.
+  const setupForm = { config: { rateLimit: { max: 15, timeWindow: "10 minutes" } } };
 
   app.post("/partners/applications", publicForm, async (request, reply) => {
     const body = merchantApplication.parse(request.body);
@@ -275,11 +279,14 @@ export default async function onboardingRoutes(app: FastifyInstance) {
   /** A lost or expired link: issue a new one, which voids the old. */
   app.post("/admin/setup-links/:kind/:subjectId", admin, async (request) => {
     const { kind, subjectId } = z
-      .object({ kind: z.enum(["MERCHANT_STAFF", "COURIER"]), subjectId: z.string() })
+      .object({ kind: z.enum(["MERCHANT_STAFF", "COURIER", "ADMIN"]), subjectId: z.string() })
       .parse(request.params);
     const subject = kind === "COURIER"
       ? await prisma.courier.findUnique({ where: { id: subjectId }, select: { email: true, firstName: true } })
-      : await prisma.merchantStaff.findUnique({ where: { id: subjectId }, select: { email: true, firstName: true } });
+      : kind === "ADMIN"
+        ? await prisma.adminUser.findUnique({ where: { id: subjectId }, select: { email: true, name: true } })
+            .then((a) => (a ? { email: a.email, firstName: a.name } : null))
+        : await prisma.merchantStaff.findUnique({ where: { id: subjectId }, select: { email: true, firstName: true } });
     if (!subject) throw notFound("Account");
     const token = newToken();
     await prisma.$transaction([
@@ -304,13 +311,47 @@ export default async function onboardingRoutes(app: FastifyInstance) {
 
   // --- Account setup ----------------------------------------------------------
 
-  app.post("/auth/setup-password", publicForm, async (request) => {
-    const body = z.object({ token: z.string().min(20).max(200), password: PASSWORD }).parse(request.body);
+  /**
+   * Staff accounts enrol a second factor during setup: this issues the secret
+   * for the authenticator app without using up the link. Asking again returns
+   * the same secret, so a reload does not invalidate what was already scanned.
+   */
+  app.post("/auth/setup-totp", setupForm, async (request) => {
+    const { token } = z.object({ token: z.string().min(20).max(200) }).parse(request.body);
+    const row = await prisma.accountSetupToken.findUnique({ where: { tokenHash: hash(token) } });
+    if (!row || row.usedAt || row.expiresAt < new Date() || row.kind !== "ADMIN") {
+      throw badRequest("LINK_INVALID", "Dieser Link ist ungültig oder abgelaufen. Bitte fordere einen neuen an.");
+    }
+    const admin = await prisma.adminUser.findUniqueOrThrow({ where: { id: row.subjectId } });
+    const secret = admin.totpPendingSecret ?? totp.generateSecret();
+    if (!admin.totpPendingSecret) {
+      await prisma.adminUser.update({ where: { id: admin.id }, data: { totpPendingSecret: secret } });
+    }
+    return { secret, otpauthUri: totp.otpauthUri("Liefero Admin", admin.email, secret) };
+  });
+
+  app.post("/auth/setup-password", setupForm, async (request) => {
+    const body = z
+      .object({ token: z.string().min(20).max(200), password: PASSWORD, totpCode: z.string().optional() })
+      .parse(request.body);
     const passwordHash = await argon2.hash(body.password, { type: argon2.argon2id });
 
     const used = await prisma.$transaction(async (tx) => {
       const row = await tx.accountSetupToken.findUnique({ where: { tokenHash: hash(body.token) } });
       if (!row || row.usedAt || row.expiresAt < new Date()) return null;
+
+      // Staff: the link is only used up once a code from the new authenticator
+      // checks out, so a mistyped code can simply be tried again.
+      let totpData: { totpSecret: string; totpPendingSecret: null; totpLastStep: number } | null = null;
+      if (row.kind === "ADMIN") {
+        const admin = await tx.adminUser.findUniqueOrThrow({ where: { id: row.subjectId } });
+        const step = admin.totpPendingSecret && body.totpCode
+          ? totp.verify(admin.totpPendingSecret, body.totpCode, Date.now(), null)
+          : null;
+        if (step == null) return "TOTP_INVALID" as const;
+        totpData = { totpSecret: admin.totpPendingSecret!, totpPendingSecret: null, totpLastStep: step };
+      }
+
       const claimed = await tx.accountSetupToken.updateMany({
         where: { id: row.id, usedAt: null },
         data: { usedAt: new Date() },
@@ -318,11 +359,16 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       if (claimed.count !== 1) return null;
       if (row.kind === "COURIER") {
         await tx.courier.update({ where: { id: row.subjectId }, data: { passwordHash } });
+      } else if (row.kind === "ADMIN") {
+        await tx.adminUser.update({ where: { id: row.subjectId }, data: { passwordHash, ...totpData! } });
       } else {
         await tx.merchantStaff.update({ where: { id: row.subjectId }, data: { passwordHash } });
       }
       return row.kind;
     });
+    if (used === "TOTP_INVALID") {
+      throw badRequest("TOTP_INVALID", "Der Code aus der Authenticator-App stimmt nicht. Bitte erneut versuchen.");
+    }
     // One answer for unknown, used and expired links: the response must not
     // tell someone probing tokens which ones once existed.
     if (!used) throw badRequest("LINK_INVALID", "Dieser Link ist ungültig oder abgelaufen. Bitte fordere einen neuen an.");
@@ -330,11 +376,11 @@ export default async function onboardingRoutes(app: FastifyInstance) {
   });
 }
 
-function newToken() {
+export function newToken() {
   return randomBytes(32).toString("base64url");
 }
 
-function hash(token: string) {
+export function hash(token: string) {
   return createHash("sha256").update(token).digest("hex");
 }
 
@@ -352,9 +398,10 @@ async function uniqueSlug(tx: Prisma.TransactionClient, name: string) {
   return `${base}-${randomBytes(3).toString("hex")}`;
 }
 
-async function sendSetupLink(to: string, name: string, token: string, kind: string, dedupe: string) {
-  const link = `${env.PUBLIC_WEB_URL}/setup#token=${encodeURIComponent(token)}`;
-  const role = kind === "COURIER" ? "Kurier-App" : "Partner-Konsole";
+export async function sendSetupLink(to: string, name: string, token: string, kind: string, dedupe: string) {
+  const base = kind === "ADMIN" ? env.ADMIN_WEB_URL : env.PUBLIC_WEB_URL;
+  const link = `${base}/setup#token=${encodeURIComponent(token)}`;
+  const role = kind === "COURIER" ? "Kurier-App" : kind === "ADMIN" ? "Admin-Konsole" : "Partner-Konsole";
   const text =
     `Hallo ${name},\n\nwillkommen bei Liefero! Lege hier dein Passwort für die ${role} fest:\n${link}\n\n` +
     "Der Link ist 7 Tage gültig und funktioniert nur einmal.";

@@ -17,7 +17,7 @@ import {
  * whether the time we showed them was true.
  */
 export default async function intelligenceRoutes(app: FastifyInstance) {
-  const admin = { preHandler: app.requireActor("ADMIN") };
+  const admin = { preHandler: app.requireAdmin("OPS") };
 
   app.get("/ops/models/eta", admin, async () => {
     const health = await etaHealth();

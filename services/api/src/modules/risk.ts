@@ -129,7 +129,7 @@ export default async function riskRoutes(app: FastifyInstance) {
   // Review queue
   // -------------------------------------------------------------------------
 
-  const admin = { preHandler: app.requireActor("ADMIN") };
+  const admin = { preHandler: app.requireAdmin("OPS", "SUPPORT") };
 
   app.get("/risk/queue", admin, async (request) => {
     const { status } = z

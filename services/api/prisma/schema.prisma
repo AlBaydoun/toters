@@ -1973,3 +1973,56 @@ model AccountSetupToken {
 
   @@index([subjectId])
 }
+
+// ---------------------------------------------------------------------------
+// Staff accounts and push
+// ---------------------------------------------------------------------------
+
+/// OWNER manages staff and everything else; OPS reviews shops and couriers;
+/// SUPPORT handles problem reports and refunds.
+enum AdminRole {
+  OWNER
+  OPS
+  SUPPORT
+}
+
+/// A Liefero staff member. These accounts can refund money and let traders
+/// sell, so sign-in always needs a second factor (TOTP), failed attempts lock
+/// the account for a while, and every request is written to the audit log.
+model AdminUser {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  name              String
+  role              AdminRole
+  passwordHash      String?
+  /// Base32 TOTP secret, set when enrolment is confirmed with a valid code.
+  totpSecret        String?
+  /// Issued during setup and only promoted once a code from it is verified.
+  totpPendingSecret String?
+  /// The last time step accepted, so a code cannot be used twice.
+  totpLastStep      Int?
+  failedLogins      Int       @default(0)
+  lockedUntil       DateTime?
+  disabledAt        DateTime?
+  lastLoginAt       DateTime?
+  createdAt         DateTime  @default(now())
+}
+
+/// A device that can receive push notifications for a customer or courier.
+/// Transactional messages only — order progress, support answers, job offers.
+/// Marketing pushes would need separate consent (§7 UWG) and are not sent.
+model PushToken {
+  id          String    @id @default(cuid())
+  /// CUSTOMER | COURIER
+  subjectType String
+  subjectId   String
+  /// Expo push token. One device, one row; re-registering moves it.
+  token       String    @unique
+  platform    String
+  /// Set when the push service reports the device gone; never sent to again.
+  disabledAt  DateTime?
+  lastSeenAt  DateTime  @default(now())
+  createdAt   DateTime  @default(now())
+
+  @@index([subjectType, subjectId])
+}

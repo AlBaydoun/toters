@@ -6,6 +6,7 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { gate } from "./risk.js";
 import { refundOrder } from "./payments.js";
+import { mediaStorage } from "../lib/media.js";
 import { support as rules } from "@liefero/shared";
 
 /**
@@ -30,7 +31,7 @@ const reportSchema = z.object({
 
 export default async function supportRoutes(app: FastifyInstance) {
   const customer = { preHandler: app.requireActor("CUSTOMER") };
-  const staff = { preHandler: app.requireActor("ADMIN") };
+  const staff = { preHandler: app.requireAdmin("SUPPORT") };
 
   app.post("/orders/:id/issues", customer, async (request, reply) => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
@@ -159,7 +160,18 @@ export default async function supportRoutes(app: FastifyInstance) {
       take: 100,
       include: { order: { select: { reference: true, grandTotal: true, items: true } } },
     });
-    return rows.map((r) => ({ ...r, overdue: r.status === "OPEN" && r.respondBy.getTime() < now }));
+    // Photos as short-lived signed links: staff see them, nobody keeps a URL.
+    const media = await prisma.mediaAsset.findMany({
+      where: { id: { in: rows.flatMap((r) => r.photoMediaIds) } },
+      select: { id: true, storageKey: true },
+    });
+    return Promise.all(rows.map(async (r) => ({
+      ...r,
+      overdue: r.status === "OPEN" && r.respondBy.getTime() < now,
+      photoUrls: await Promise.all(
+        media.filter((m) => r.photoMediaIds.includes(m.id)).map((m) => mediaStorage.signedUrl(m.storageKey, 900)),
+      ),
+    })));
   });
 
   app.post("/admin/support/cases/:id/resolve", staff, async (request) => {

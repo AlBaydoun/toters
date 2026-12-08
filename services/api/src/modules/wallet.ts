@@ -390,7 +390,7 @@ export default async function walletRoutes(app: FastifyInstance) {
    * watching: crossing €1m over twelve months triggers a notification duty to
    * BaFin, and discovering that after the fact is far worse than tracking it.
    */
-  app.get("/admin/wallet/zag-status", { preHandler: app.requireActor("ADMIN") }, async () => {
+  app.get("/admin/wallet/zag-status", { preHandler: app.requireAdmin() }, async () => {
     const since = new Date(Date.now() - 365 * 86_400_000);
     const agg = await prisma.topUp.aggregate({
       where: { status: "COMPLETED", completedAt: { gte: since } },

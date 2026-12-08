@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { View, Text, ScrollView, Pressable, TextInput, ActivityIndicator, Alert } from "react-native";
+import { View, Text, ScrollView, Pressable, TextInput, ActivityIndicator, Alert, Image } from "react-native";
+import * as ImagePicker from "expo-image-picker";
 import { formatEur } from "@liefero/shared";
 import { ui } from "../components/ui";
 import { theme } from "../lib/theme";
-import { api, ApiError, type IssueKind, type Tracking } from "../lib/api";
+import { api, ApiError, uploadImage, type IssueKind, type Tracking } from "../lib/api";
 import type { ScreenProps } from "../lib/navigation";
 
 const KINDS: { key: IssueKind; label: string; items: boolean }[] = [
@@ -28,6 +29,8 @@ export function ReportIssueScreen({ route, navigation }: ScreenProps<"ReportIssu
   const [remedy, setRemedy] = useState<"REFUND_TO_PAYMENT" | "CREDIT" | null>(null);
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
+  const [photos, setPhotos] = useState<{ mediaId: string; uri: string }[]>([]);
+  const [uploading, setUploading] = useState(false);
 
   useEffect(() => { void api.tracking(orderId).then(setOrder).catch(() => undefined); }, [orderId]);
 
@@ -38,6 +41,32 @@ export function ReportIssueScreen({ route, navigation }: ScreenProps<"ReportIssu
     return sum + (q >= line.quantity ? line.lineTotal : Math.round((line.lineTotal * q) / line.quantity));
   }, 0);
 
+  /**
+   * A photo of the damage. Uploaded through the same pipeline as chat photos:
+   * location and camera metadata are stripped on the server before storage,
+   * and the photo is deleted after 90 days.
+   */
+  async function addPhoto(source: "camera" | "library") {
+    const permission = source === "camera"
+      ? await ImagePicker.requestCameraPermissionsAsync()
+      : await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) return;
+    const picked = source === "camera"
+      ? await ImagePicker.launchCameraAsync({ quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images })
+      : await ImagePicker.launchImageLibraryAsync({ quality: 0.6, mediaTypes: ImagePicker.MediaTypeOptions.Images });
+    const asset = picked.canceled ? null : picked.assets[0];
+    if (!asset) return;
+    setUploading(true);
+    try {
+      const uploaded = await uploadImage(asset.uri, asset.mimeType ?? "image/jpeg");
+      setPhotos((current) => [...current, { mediaId: uploaded.mediaId, uri: asset.uri }]);
+    } catch (e) {
+      Alert.alert("Foto nicht hochgeladen", e instanceof ApiError ? e.message : "Bitte erneut versuchen.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
   async function submit() {
     if (!remedy) return;
     setBusy(true);
@@ -47,6 +76,7 @@ export function ReportIssueScreen({ route, navigation }: ScreenProps<"ReportIssu
         remedy,
         items: needsItems ? claimed.map(([orderItemId, quantity]) => ({ orderItemId, quantity })) : [],
         description: description.trim() || undefined,
+        photoMediaIds: photos.map((p) => p.mediaId),
       });
       Alert.alert(
         result.status === "RESOLVED" ? "Erledigt" : "Danke für deine Meldung",
@@ -106,6 +136,26 @@ export function ReportIssueScreen({ route, navigation }: ScreenProps<"ReportIssu
         style={[ui.input, { minHeight: 80 }]}
       />
 
+      <View style={ui.row}>
+        <Text style={ui.body}>Fotos (optional)</Text>
+        {photos.length < 5 ? (
+          <View style={[ui.row, { gap: theme.spacing(2) }]}>
+            <Pressable onPress={() => void addPhoto("camera")} disabled={uploading}><Text style={ui.link}>Kamera</Text></Pressable>
+            <Pressable onPress={() => void addPhoto("library")} disabled={uploading}><Text style={ui.link}>Galerie</Text></Pressable>
+          </View>
+        ) : null}
+      </View>
+      {uploading ? <ActivityIndicator color={theme.colors.primary} /> : null}
+      {photos.length > 0 ? (
+        <View style={ui.chips}>
+          {photos.map((p) => (
+            <Pressable key={p.mediaId} onPress={() => setPhotos(photos.filter((x) => x.mediaId !== p.mediaId))} accessibilityLabel="Foto entfernen">
+              <Image source={{ uri: p.uri }} style={{ width: 72, height: 72, borderRadius: theme.radius.sm }} />
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
       <Text style={theme.type.h2}>Wie möchtest du dein Geld?</Text>
       {(["REFUND_TO_PAYMENT", "CREDIT"] as const).map((r) => (
         <Pressable
@@ -124,7 +174,7 @@ export function ReportIssueScreen({ route, navigation }: ScreenProps<"ReportIssu
 
       <Pressable
         style={[ui.primary, (busy || !remedy || (needsItems && claimed.length === 0)) && { opacity: 0.5 }]}
-        disabled={busy || !remedy || (needsItems && claimed.length === 0)}
+        disabled={busy || uploading || !remedy || (needsItems && claimed.length === 0)}
         onPress={submit}
       >
         <Text style={ui.primaryText}>Meldung senden</Text>

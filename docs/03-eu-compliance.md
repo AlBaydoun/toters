@@ -347,3 +347,35 @@ Postgres that:
   shared-card fraud checks.
 - **The retention sweep now actually runs, daily.** It had been written but
   never scheduled, so none of the deadlines in this document were being met.
+
+## 15. Staff access, sign-in codes, push
+
+- **Staff accounts (GDPR Art. 32, security of processing).** Staff can refund
+  money, read customers' problem reports and let traders sell, so:
+  - every sign-in needs the password plus a TOTP code from an authenticator
+    app (RFC 6238, tested against the RFC's own vectors), and a code cannot
+    be used twice;
+  - five failed attempts lock the account for 15 minutes;
+  - access is role-based (OWNER, OPS, SUPPORT), and the role and active
+    status are re-read on every request, so disabling someone takes effect
+    immediately rather than when their token expires;
+  - every staff request, reads included, is written to the audit log (who,
+    what, which record, outcome). Accountability under Art. 5(2) covers who
+    looked at personal data, not only who changed it;
+  - sessions in the admin console end when the tab closes.
+- **Shops go live only after verification (DSA Art. 30(2)).** A staff member
+  confirms that the identity document, trade register entry and payout
+  account were checked; the confirmation is recorded under their name.
+- **Sign-in codes are delivered.** Email goes through the mailer, SMS through
+  seven.io, a German provider processing in the EU. Requests are limited per
+  network address and per destination (three per 15 minutes), and phone numbers
+  are normalised so the limit cannot be dodged by rewriting a number. An
+  unlimited SMS endpoint is how SMS-pumping fraud runs up a phone bill.
+- **Push notifications are transactional only**: order progress, support
+  answers, job offers. Promotional pushes would need consent under §7 UWG and
+  are not sent. Texts carry nothing private on the lock screen; chat
+  notifications say who wrote, never what. Devices the push service reports as
+  gone are retired, and a token re-registered by another account moves to it.
+- **No launch-waitlist signup.** Collecting emails to announce a launch is
+  promotional and needs double opt-in; it is not built. Saved out-of-zone
+  addresses already show where demand is.

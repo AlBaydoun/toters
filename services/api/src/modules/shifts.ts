@@ -206,7 +206,7 @@ export default async function shiftRoutes(app: FastifyInstance) {
    * admin-only. It was briefly unauthenticated, which would have been a
    * reportable breach under GDPR Art. 33.
    */
-  app.get("/payroll/run", { preHandler: app.requireActor("ADMIN") }, async (request) => {
+  app.get("/payroll/run", { preHandler: app.requireAdmin() }, async (request) => {
     const { from, to } = z
       .object({ from: z.string().datetime(), to: z.string().datetime() })
       .parse(request.query);

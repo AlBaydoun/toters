@@ -19,6 +19,14 @@ const schema = z.object({
   MAIL_FROM_NAME: z.string().default("Liefero"),
   /** Where account-setup links point. */
   PUBLIC_WEB_URL: z.string().default("https://partner.liefero.de"),
+  ADMIN_WEB_URL: z.string().default("https://admin.liefero.de"),
+  /** SMS for sign-in codes via seven.io (Germany). Without a key, kept in memory. */
+  SEVEN_API_KEY: z.string().optional(),
+  SMS_SENDER: z.string().max(11).default("Liefero"),
+  /** "expo" sends real pushes through Expo's service; "memory" keeps them for tests and development. */
+  PUSH_PROVIDER: z.enum(["expo", "memory"]).optional(),
+  /** Optional: Expo's enhanced push security, when enabled on the Expo account. */
+  EXPO_ACCESS_TOKEN: z.string().optional(),
   SUPPORT_EMAIL: z.string().default("hilfe@liefero.de"),
   /** The platform's own invoicing identity (§14 UStG). Placeholders until the company exists. */
   LEGAL_ENTITY_NAME: z.string().default("Liefero GmbH (Platzhalter)"),

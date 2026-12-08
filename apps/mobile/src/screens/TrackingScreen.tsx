@@ -4,6 +4,7 @@ import { t, formatEur } from "@liefero/shared";
 import { theme } from "../lib/theme";
 import { type CancelResult, api, type Tracking } from "../lib/api";
 import { DeliveryMap } from "../components/DeliveryMap";
+import { registerForPush } from "../lib/push";
 import { CourierBadge } from "../components/CourierBadge";
 import type { ScreenProps } from "../lib/navigation";
 
@@ -12,6 +13,8 @@ const STEPS = ["AWAITING_MERCHANT", "PREPARING", "AWAITING_COURIER", "OUT_FOR_DE
 export function TrackingScreen({ route, navigation }: ScreenProps<"Tracking">) {
   const { orderId } = route.params;
   const [tracking, setTracking] = useState<Tracking | null>(null);
+  // The moment push obviously helps: an order is on its way. Asked once.
+  useEffect(() => { void registerForPush(true).catch(() => undefined); }, []);
 
   useEffect(() => {
     let active = true;

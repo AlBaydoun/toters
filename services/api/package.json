@@ -12,7 +12,8 @@
     "seed": "tsx prisma/seed.ts",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/**/*.test.js",
     "test:integration": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/integration/*.integration.js",
-    "migrate:deploy": "prisma migrate deploy"
+    "migrate:deploy": "prisma migrate deploy",
+    "admin:create": "tsx scripts/create-admin.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",

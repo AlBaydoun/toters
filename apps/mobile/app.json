@@ -9,11 +9,39 @@
     "android": {
       "package": "de.liefero.customer",
       "versionCode": 1,
-      "adaptiveIcon": { "backgroundColor": "#0B7A5B" },
-      "permissions": ["ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "POST_NOTIFICATIONS", "CAMERA"],
-      "blockedPermissions": ["ACCESS_BACKGROUND_LOCATION"]
+      "adaptiveIcon": {
+        "backgroundColor": "#0B7A5B"
+      },
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "POST_NOTIFICATIONS",
+        "CAMERA"
+      ],
+      "blockedPermissions": [
+        "ACCESS_BACKGROUND_LOCATION"
+      ]
     },
-    "locales": { "de": "./locales/de.json", "en": "./locales/en.json" },
-    "extra": { "apiBaseUrl": "http://10.0.2.2:4000/v1" }
+    "locales": {
+      "de": "./locales/de.json",
+      "en": "./locales/en.json"
+    },
+    "extra": {
+      "apiBaseUrl": "http://10.0.2.2:4000/v1",
+      "eas": {
+        "projectId": ""
+      }
+    },
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "color": "#0B7A5B"
+        }
+      ]
+    ],
+    "ios": {
+      "infoPlist": {}
+    }
   }
 }

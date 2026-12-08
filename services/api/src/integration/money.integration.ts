@@ -6,6 +6,7 @@ import { grantCredit, spendCredit, invariantHolds, InsufficientCreditError } fro
 import { releaseOrderFunds } from "../lib/settlement.js";
 import { deliverBatch } from "../lib/outbox.js";
 import { awardCashback } from "../modules/cashback.js";
+import { createAdmin } from "./fixtures.js";
 
 /**
  * Money regression tests, driven through the real HTTP routes against Postgres.
@@ -242,7 +243,7 @@ test("refunds are staff-only and bounded by what was paid", { skip: !enabled }, 
   });
   assert.equal(minted.status, 403);
 
-  const admin = app.jwt.sign({ sub: c.userId, actor: "ADMIN" });
+  const admin = (await createAdmin(app, "SUPPORT")).token;
   const tooMuch = await call(admin, "POST", "/v1/payments/refund", {
     orderId: order.id, amount: 5350, reason: "REFUND_GROCERY_ISSUE", asCredit: true,
   });

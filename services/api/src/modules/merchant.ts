@@ -136,6 +136,9 @@ export default async function merchantRoutes(app: FastifyInstance) {
           metadata: prepMinutes ? { prepMinutes } : undefined,
         },
       });
+      await emit(tx, "order.accepted", {}, {
+        aggregate: "order", aggregateId: id, correlationId: correlationId(), actorType: "MERCHANT", actorId: request.userId ?? null,
+      });
       return tx.order.update({
         where: { id },
         data: { status: "PREPARING", acceptedAt: new Date() },
@@ -640,6 +643,11 @@ async function advanceFulfilment(
         await tx.orderEvent.create({
           data: { orderId, status: orderTo, actorType: "MERCHANT", actorId, metadata: { multiStore: true } },
         });
+        if (orderTo === "PREPARING") {
+          await emit(tx, "order.accepted", { multiStore: true }, {
+            aggregate: "order", aggregateId: orderId, correlationId: correlationId(), actorType: "MERCHANT", actorId,
+          });
+        }
       }
     }
     return {

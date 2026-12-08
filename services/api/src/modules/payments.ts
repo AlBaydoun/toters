@@ -141,7 +141,7 @@ export default async function paymentRoutes(app: FastifyInstance) {
    * goodwill, is GRANTED. Refunding cashback-paid goods as purchased balance
    * would launder our marketing credit into money the customer can withdraw.
    */
-  app.post("/payments/refund", { preHandler: app.requireActor("ADMIN") }, idempotent("payments.refund", async (request) => {
+  app.post("/payments/refund", { preHandler: app.requireAdmin("SUPPORT") }, idempotent("payments.refund", async (request) => {
     const { orderId, amount, reason, asCredit } = z
       .object({
         orderId: z.string(),

@@ -149,6 +149,8 @@ export interface RiskFlaggedPayload {
 }
 
 export interface AssignmentOfferedPayload {
+  /** So a push can open the offer directly. */
+  assignmentId: string;
   orderId: string;
   courierId: string;
   score: number;

@@ -15,6 +15,8 @@ import discoveryRoutes from "./modules/discovery.js";
 import supportRoutes from "./modules/support.js";
 import emailRoutes from "./modules/emails.js";
 import onboardingRoutes from "./modules/onboarding.js";
+import staffRoutes from "./modules/staff.js";
+import notificationRoutes from "./modules/notifications.js";
 import { runRetentionSweep } from "./modules/retention.js";
 import {
   withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
@@ -57,6 +59,9 @@ declare module "fastify" {
       ...allowed: import("./plugins/auth.js").Actor[]
     ) => (request: import("fastify").FastifyRequest) => Promise<void>;
     requireService: (request: import("fastify").FastifyRequest) => Promise<void>;
+    requireAdmin: (
+      ...allowed: import("./plugins/auth.js").AdminRole[]
+    ) => (request: import("fastify").FastifyRequest) => Promise<void>;
   }
 }
 
@@ -261,12 +266,44 @@ export async function buildServer() {
         },
       });
     }
+    // Errors that carry their own client status — rate limiting (429), a body
+    // too large (413), an unsupported media type (415) — keep it. They used to
+    // fall through to 500, telling a throttled client the server was broken.
+    const status = (error as { statusCode?: number }).statusCode;
+    if (typeof status === "number" && status >= 400 && status < 500) {
+      return reply.code(status).send({
+        error: { code: status === 429 ? "RATE_LIMITED" : "BAD_REQUEST", message: error instanceof Error ? error.message : "Request refused." },
+      });
+    }
     if ((error as { validation?: unknown }).validation) {
       const message = error instanceof Error ? error.message : "Invalid request.";
       return reply.code(400).send({ error: { code: "VALIDATION_ERROR", message } });
     }
     request.log.error(error);
     return reply.code(500).send({ error: { code: "INTERNAL_ERROR", message: "Something went wrong." } });
+  });
+
+  /**
+   * Audit every staff request — reads too, because looking at a customer's
+   * problem report is processing their data (GDPR Art. 5(2) accountability).
+   * Ids and outcome only; bodies are not copied into the log.
+   */
+  app.addHook("onResponse", async (request, reply) => {
+    if (request.actorType !== "ADMIN" || !request.userId) return;
+    const params = (request.params ?? {}) as Record<string, string>;
+    await prisma.auditLog
+      .create({
+        data: {
+          actorType: "ADMIN",
+          actorId: request.userId,
+          action: `${request.method} ${request.routeOptions.url ?? request.url}`,
+          entityType: (request.routeOptions.url ?? "").split("/")[3] ?? "unknown",
+          entityId: params.id ?? params.subjectId ?? "",
+          metadata: { statusCode: reply.statusCode, params, role: request.adminRole ?? null },
+          ipAddress: request.ip,
+        },
+      })
+      .catch((error) => request.log.error({ err: error }, "audit write failed"));
   });
 
   app.get("/health", async () => ({ status: "ok", region: env.DATA_REGION }));
@@ -320,6 +357,8 @@ export async function buildServer() {
   await app.register(supportRoutes, { prefix: "/v1" });
   await app.register(emailRoutes, { prefix: "/v1" });
   await app.register(onboardingRoutes, { prefix: "/v1" });
+  await app.register(staffRoutes, { prefix: "/v1" });
+  await app.register(notificationRoutes, { prefix: "/v1" });
 
   return app;
 }

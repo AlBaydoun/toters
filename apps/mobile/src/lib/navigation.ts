@@ -6,6 +6,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
  * navigate() call passes the params the destination actually needs.
  */
 export type RootStackParamList = {
+  SignIn: undefined;
   Discover: undefined;
   Merchant: { slug: string };
   /** Optional: the screen falls back to the account default address. */

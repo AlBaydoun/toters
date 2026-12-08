@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { View, Text, TextInput, Pressable, StyleSheet, Alert, ActivityIndicator } from "react-native";
 import { api, ApiError, saveSession } from "../lib/api";
 import type { ScreenProps } from "../lib/navigation";
+import { registerForPush } from "../lib/push";
 
 const theme = { bg: "#14201B", surface: "#1D2C26", text: "#F4F7F5", muted: "#93A39C", accent: "#3FBF8F" };
 
@@ -21,6 +22,8 @@ export function LoginScreen({ navigation }: ScreenProps<"Login">) {
     try {
       const result = await api.login(email.trim(), password);
       await saveSession(result.accessToken, result.refreshToken, result.courier.id);
+      // Offers expire in seconds: without push, a backgrounded app misses them.
+      await registerForPush(true).catch(() => undefined);
       navigation.replace("Shift");
     } catch (e) {
       Alert.alert("Anmeldung fehlgeschlagen", e instanceof ApiError ? e.message : "Bitte erneut versuchen.");

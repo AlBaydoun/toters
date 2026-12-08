@@ -1,0 +1,44 @@
+/*
+ * An office tool, used for hours at a desk: calm, dense enough to scan a
+ * queue, and unambiguous about anything that moves money.
+ */
+:root {
+  --bg: #F6F7F5;
+  --surface: #FFFFFF;
+  --border: #DDE2DE;
+  --text: #14201B;
+  --muted: #5F6B65;
+  --accent: #0B7A5B;
+  --warn: #9A6A00;
+  --danger: #B3402A;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0F1512; --surface: #1A231F; --border: #33413A;
+    --text: #F2F6F4; --muted: #93A39C; --accent: #3FBF8F; --warn: #E8B84B; --danger: #E06B52;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+h1 { font-size: 22px; margin: 0 0 12px; }
+h2 { font-size: 17px; margin: 0 0 8px; }
+button { font: inherit; cursor: pointer; border: 1px solid transparent; border-radius: var(--radius); min-height: 38px; padding: 0 14px; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { background: var(--accent); color: #fff; font-weight: 600; }
+.btn-secondary { background: var(--surface); color: var(--text); border-color: var(--border); }
+.btn-danger { background: var(--surface); color: var(--danger); border-color: var(--danger); }
+input, select, textarea { font: inherit; width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+.muted { color: var(--muted); }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.grow { flex: 1; }
+.stack { display: grid; gap: 12px; }
+.tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); }
+.tag-warn { color: var(--warn); border-color: var(--warn); }
+.tag-danger { color: var(--danger); border-color: var(--danger); }
+.error { color: var(--danger); }
+main { max-width: 980px; margin: 0 auto; padding: 20px; }
+table { width: 100%; border-collapse: collapse; }
+td, th { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+code { font-size: 13px; }

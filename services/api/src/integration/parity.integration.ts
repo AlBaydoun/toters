@@ -5,7 +5,7 @@ import { buildServer } from "../server.js";
 import { deliverBatch } from "../lib/outbox.js";
 import { mailer, MemoryMailer } from "../lib/mailer.js";
 import { captureAcross } from "../lib/settlement.js";
-import { createStore, createCustomer, balances } from "./fixtures.js";
+import { createStore, createCustomer, balances, createAdmin } from "./fixtures.js";
 
 /**
  * The eight features Toters' public site lists that Liefero lacked: search,
@@ -204,7 +204,7 @@ test("issue report: a large claim waits for a person, who can approve or decline
   assert.equal(report.body.status, "OPEN");
   assert.ok(report.body.respondBy);
 
-  const admin = app.jwt.sign({ sub: c.userId, actor: "ADMIN" });
+  const admin = (await createAdmin(app, "SUPPORT")).token;
   const queue = await app.inject({ method: "GET", url: "/v1/admin/support/cases", headers: { authorization: `Bearer ${admin}` } });
   assert.ok(queue.json().some((x: { id: string }) => x.id === report.body.id));
 
@@ -280,7 +280,7 @@ test("shop application: apply, approve, set a password once, sign in — but not
   });
   assert.equal(applied.statusCode, 201, applied.body);
 
-  const admin = app.jwt.sign({ sub: "ops", actor: "ADMIN" });
+  const admin = (await createAdmin(app, "OPS")).token;
   const city = await prisma.city.findFirstOrThrow({ where: { id: store.cityId } });
   const approved = await app.inject({
     method: "POST", url: `/v1/admin/applications/merchants/${applied.json().id}/approve`,
@@ -322,7 +322,7 @@ test("courier application: under-18s refused; approved couriers sign in only onc
   });
   assert.equal(applied.statusCode, 201, applied.body);
 
-  const admin = app.jwt.sign({ sub: "ops", actor: "ADMIN" });
+  const admin = (await createAdmin(app, "OPS")).token;
   const approved = await app.inject({
     method: "POST", url: `/v1/admin/applications/couriers/${applied.json().id}/approve`,
     headers: { authorization: `Bearer ${admin}` }, payload: {},

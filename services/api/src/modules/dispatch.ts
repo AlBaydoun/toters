@@ -286,6 +286,7 @@ export async function runDispatchRound(cityId: string) {
         tx,
         "assignment.offered",
         {
+          assignmentId: created.id,
           orderId: assignment.orderId,
           courierId: assignment.courierId,
           score: assignment.cost,

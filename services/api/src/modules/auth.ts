@@ -3,24 +3,57 @@ import { z } from "zod";
 import crypto from "node:crypto";
 import { prisma } from "../lib/prisma.js";
 import { env } from "../lib/env.js";
-import { badRequest, forbidden, unauthorized } from "../lib/errors.js";
+import { AppError, badRequest, forbidden, unauthorized } from "../lib/errors.js";
 import argon2 from "argon2";
+import { sendOnce, esc } from "../lib/mailer.js";
+import { sms } from "../lib/sms.js";
 
 const OTP_TTL_MINUTES = 15;
 const MAX_OTP_ATTEMPTS = 5;
+const OTP_WINDOW_MINUTES = 15;
+const OTP_MAX_PER_WINDOW = 3;
+
+/**
+ * One spelling per phone number, so "0171 1234567" and "+49 171 1234567" are
+ * the same account and share the same request limit. German numbers without a
+ * country code are assumed; anything else must be given in +international form.
+ */
+export function normalisePhone(input: string): string {
+  const digits = input.replace(/[^\d+]/g, "");
+  const international = digits.startsWith("+") ? digits : digits.startsWith("00") ? `+${digits.slice(2)}` : digits.startsWith("0") ? `+49${digits.slice(1)}` : `+${digits}`;
+  if (!/^\+[1-9]\d{7,14}$/.test(international)) throw badRequest("INVALID_PHONE", "Bitte gib eine gültige Telefonnummer an.");
+  return international;
+}
 
 const sha256 = (v: string) => crypto.createHash("sha256").update(v).digest("hex");
 
 export default async function authRoutes(app: FastifyInstance) {
   /** Phone-first OTP: fewer signup fields, higher conversion, no password to leak. */
-  app.post("/auth/otp/request", async (request) => {
-    const { destination, channel } = z
-      .object({ destination: z.string().min(6), channel: z.enum(["sms", "email"]).default("sms") })
+  /**
+   * Send a sign-in code by SMS or email.
+   *
+   * The code used to be stored and never sent — nobody could sign in outside a
+   * developer's log. It is now delivered, and requests are limited per address
+   * and per destination: an SMS endpoint without limits is how SMS-pumping
+   * fraud runs up a phone bill.
+   */
+  app.post("/auth/otp/request", { config: { rateLimit: { max: 5, timeWindow: "10 minutes" } } }, async (request) => {
+    const body = z
+      .object({ destination: z.string().trim().min(6).max(200) })
       .parse(request.body);
+    const isEmail = body.destination.includes("@");
+    const destination = isEmail ? z.string().email().parse(body.destination.toLowerCase()) : normalisePhone(body.destination);
+    const channel = isEmail ? "email" : "sms";
 
-    const code = String(crypto.randomInt(100_000, 999_999));
+    const recent = await prisma.otpChallenge.count({
+      where: { destination, createdAt: { gt: new Date(Date.now() - OTP_WINDOW_MINUTES * 60_000) } },
+    });
+    if (recent >= OTP_MAX_PER_WINDOW) {
+      throw new AppError(429, "OTP_THROTTLED", "Zu viele Codes angefordert. Bitte warte ein paar Minuten.");
+    }
 
-    await prisma.otpChallenge.create({
+    const code = String(crypto.randomInt(100_000, 1_000_000));
+    const challenge = await prisma.otpChallenge.create({
       data: {
         destination,
         channel,
@@ -29,18 +62,26 @@ export default async function authRoutes(app: FastifyInstance) {
       },
     });
 
-    // Delivery is handled by the SMS/email provider in production. Never log the
-    // code outside development.
-    if (env.NODE_ENV === "development") {
-      app.log.info({ destination, code }, "OTP issued (development only)");
+    const text = `Dein Liefero-Code: ${code}. Gültig für ${OTP_TTL_MINUTES} Minuten. Gib ihn an niemanden weiter.`;
+    if (channel === "email") {
+      await sendOnce({
+        userId: null, kind: "OTP", dedupeKey: `otp:${challenge.id}`, to: destination,
+        email: { subject: `${code} ist dein Liefero-Code`, text, html: `<p>${esc(text)}</p>` },
+      });
+    } else {
+      await sms().send(destination, text);
     }
-    return { sent: true, expiresInSeconds: OTP_TTL_MINUTES * 60 };
+    // Development convenience only, never in production logs.
+    if (env.NODE_ENV === "development") app.log.info({ code }, "OTP issued (development only)");
+    return { sent: true, channel, expiresInSeconds: OTP_TTL_MINUTES * 60 };
   });
 
   app.post("/auth/otp/verify", async (request) => {
-    const { destination, code } = z
-      .object({ destination: z.string(), code: z.string().length(6) })
+    const parsed = z
+      .object({ destination: z.string().trim().max(200), code: z.string().length(6) })
       .parse(request.body);
+    const code = parsed.code;
+    const destination = parsed.destination.includes("@") ? parsed.destination.toLowerCase() : normalisePhone(parsed.destination);
 
     const challenge = await prisma.otpChallenge.findFirst({
       where: { destination, consumedAt: null, expiresAt: { gt: new Date() } },
@@ -51,7 +92,7 @@ export default async function authRoutes(app: FastifyInstance) {
       throw badRequest("OTP_LOCKED", "Too many attempts. Request a new code.");
     }
 
-    if (challenge.codeHash !== sha256(code)) {
+    if (!crypto.timingSafeEqual(Buffer.from(challenge.codeHash), Buffer.from(sha256(code)))) {
       await prisma.otpChallenge.update({
         where: { id: challenge.id },
         data: { attempts: { increment: 1 } },
@@ -92,6 +133,12 @@ export default async function authRoutes(app: FastifyInstance) {
       data: { revokedAt: new Date() },
     });
     if (rotated.count !== 1) throw unauthorized("Session expired. Sign in again.");
+
+    // A disabled staff member's sessions end here, not at their next sign-in.
+    if (stored.actor === "ADMIN") {
+      const admin = await prisma.adminUser.findUnique({ where: { id: stored.subjectId }, select: { disabledAt: true } });
+      if (!admin || admin.disabledAt) throw unauthorized("Session expired. Sign in again.");
+    }
 
     // The same identity as the session being refreshed. This used to reissue
     // every session as a customer's.
@@ -182,7 +229,7 @@ export default async function authRoutes(app: FastifyInstance) {
 const DUMMY_HASH =
   "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHR2YWx1ZQ$J8mQx0vX3rZ8kHqLmN5pWfYbTcVdEgAhIjKlMnOpQrS";
 
-async function issueTokens(
+export async function issueTokens(
   app: FastifyInstance,
   userId: string,
   actor: string,
