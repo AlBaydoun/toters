@@ -1,7 +1,8 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
-import { badRequest, notFound } from "../lib/errors.js";
+import { settleCredit } from "../lib/reprice.js";
+import { badRequest, forbidden, notFound } from "../lib/errors.js";
 import { assertOrderActor } from "../plugins/auth.js";
 import { buildQuote, deliveryTreatmentFor, type QuoteLine, type VatCategory } from "@liefero/shared";
 
@@ -19,6 +20,22 @@ import { buildQuote, deliveryTreatmentFor, type QuoteLine, type VatCategory } fr
  */
 
 const SUBSTITUTION_TIMEOUT_SECONDS = 180;
+
+/**
+ * A line that has left the order (declined by its shop, or already marked
+ * unavailable) cannot be swapped back in, and in a multi-store basket a shop
+ * speaks only for its own goods.
+ */
+function assertLineActionable(
+  request: FastifyRequest,
+  orderMerchantId: string | null,
+  item: { quantity: number; merchantId: string | null },
+) {
+  if (item.quantity === 0) throw badRequest("ITEM_REMOVED", "This item is no longer part of the order.");
+  if (request.actorType === "MERCHANT" && (item.merchantId ?? orderMerchantId) !== request.merchantId) {
+    throw forbidden("This item belongs to another shop.");
+  }
+}
 
 export default async function substitutionRoutes(app: FastifyInstance) {
   /** Courier proposes a replacement for an out-of-stock line. */
@@ -42,6 +59,7 @@ export default async function substitutionRoutes(app: FastifyInstance) {
 
     const item = await prisma.orderItem.findFirst({ where: { id: body.orderItemId, orderId } });
     if (!item) throw notFound("Order item");
+    assertLineActionable(request, order.merchantId, item);
     if (item.substitutionStatus === "PENDING") {
       throw badRequest("ALREADY_PENDING", "A substitution is already awaiting the customer.");
     }
@@ -175,10 +193,16 @@ export default async function substitutionRoutes(app: FastifyInstance) {
     const { orderId, itemId } = z
       .object({ orderId: z.string(), itemId: z.string() })
       .parse(request.params);
-    await assertOrderActor(request, orderId);
+    const order = await assertOrderActor(request, orderId);
+    // Once the goods have left the shops the price is settled; a missing item
+    // after that is a complaint, not a re-pricing.
+    if (order.status !== "PREPARING" && order.status !== "AWAITING_COURIER") {
+      throw badRequest("NOT_SUBSTITUTABLE", "This order is past the point where items can be changed.");
+    }
 
     const item = await prisma.orderItem.findFirst({ where: { id: itemId, orderId } });
     if (!item) throw notFound("Order item");
+    assertLineActionable(request, order.merchantId, item);
 
     const updated = await prisma.$transaction(async (tx) => {
       await tx.orderItem.update({
@@ -245,6 +269,14 @@ async function recalculateOrder(
     .filter((i) => i.quantity > 0)
     .reduce((sum, i) => sum + i.depositPerUnit * i.quantity, 0);
 
+  // Credit can't pay for more than is left; the surplus goes back to the
+  // wallet. This used to clamp the total at zero and keep the difference.
+  const beforeCredit = Math.max(
+    0,
+    quote.itemsSubtotal + depositTotal + order.deliveryFee + quote.serviceFee - order.discountTotal,
+  );
+  const creditApplied = await settleCredit(tx, order, beforeCredit);
+
   return tx.order.update({
     where: { id: orderId },
     data: {
@@ -252,11 +284,8 @@ async function recalculateOrder(
       depositTotal,
       serviceFee: quote.serviceFee,
       vatBreakdown: quote.vatBreakdown,
-      grandTotal: Math.max(
-        0,
-        quote.itemsSubtotal + depositTotal + order.deliveryFee + quote.serviceFee
-          - order.discountTotal - order.creditApplied + order.tipAmount,
-      ),
+      creditApplied,
+      grandTotal: beforeCredit - creditApplied + order.tipAmount,
     },
   });
 }

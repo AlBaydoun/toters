@@ -6,7 +6,7 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { gate } from "./risk.js";
 import { refundOrder } from "./payments.js";
-import { mediaStorage } from "../lib/media.js";
+import { mediaStorage } from "../lib/storage.js";
 import { support as rules } from "@liefero/shared";
 
 /**

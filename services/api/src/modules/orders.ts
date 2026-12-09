@@ -18,7 +18,7 @@ import {
 import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { fetchRoute, straightLine } from "../lib/routing.js";
-import { mediaStorage } from "../lib/media.js";
+import { mediaStorage } from "../lib/storage.js";
 import { releaseOrderFunds, cancellationChargeFor, captureAcross } from "../lib/settlement.js";
 
 export default async function orderRoutes(app: FastifyInstance) {
@@ -238,6 +238,7 @@ export default async function orderRoutes(app: FastifyInstance) {
       include: {
         merchant: { select: { id: true, name: true, street: true, houseNumber: true, latitude: true, longitude: true } },
         fulfilments: {
+          where: { status: { not: "REJECTED" } },
           include: { merchant: { select: { id: true, name: true, street: true, houseNumber: true, type: true, latitude: true, longitude: true } } },
         },
         address: true,
@@ -310,14 +311,14 @@ export default async function orderRoutes(app: FastifyInstance) {
       if (order.status !== "AWAITING_COURIER") {
         throw badRequest("INVALID_TRANSITION", `Order is ${order.status}; every store must be ready first.`);
       }
-      const part = order.fulfilments.find((f) => f.merchantId === merchantId);
+      const part = order.fulfilments.find((f) => f.merchantId === merchantId && f.status !== "REJECTED");
       if (!part) throw notFound("Store part");
 
       const now = new Date();
       if (!part.pickedUpAt) {
         await tx.orderFulfilment.update({ where: { id: part.id }, data: { pickedUpAt: now } });
       }
-      const remaining = order.fulfilments.filter((f) => f.id !== part.id && !f.pickedUpAt).length;
+      const remaining = order.fulfilments.filter((f) => f.id !== part.id && !f.pickedUpAt && f.status !== "REJECTED").length;
       if (remaining > 0) return { status: order.status, remainingPickups: remaining };
 
       assertTransition(order.status as OrderStatus, "OUT_FOR_DELIVERY", "COURIER");

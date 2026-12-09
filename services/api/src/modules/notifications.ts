@@ -58,6 +58,11 @@ export function registerNotificationHandlers(): void {
     "Das Geschäft konnte deine Bestellung nicht annehmen. Die Reservierung auf deiner Karte wird freigegeben.",
   ));
 
+  on("push.order_partially_rejected", ["order.partially_rejected"], toCustomer(
+    "Ein Geschäft kann nicht liefern",
+    "Ein Teil deiner Bestellung entfällt und wird nicht berechnet. Der Rest kommt wie geplant. Stornieren kannst du in der App.",
+  ));
+
   // A cancellation the customer did not make (failed age check, failed recurring payment).
   on("push.order_cancelled", ["order.cancelled"], async (payload, ctx) => {
     const reason = (payload as { reason?: string }).reason;

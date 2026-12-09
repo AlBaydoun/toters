@@ -4,12 +4,14 @@ import { notify } from "../lib/push.js";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, forbidden, notFound } from "../lib/errors.js";
 import { assertOrderActor } from "../plugins/auth.js";
+import { mediaStorage } from "../lib/storage.js";
 import {
   ingestImage,
-  mediaStorage,
   MAX_UPLOAD_BYTES,
   MediaTooLargeError,
   UnsupportedMediaError,
+  MemoryStorage,
+  verifyMemoryLink,
 } from "../lib/media.js";
 import { isActive, type OrderStatus } from "@liefero/shared";
 
@@ -162,6 +164,25 @@ export default async function chatRoutes(app: FastifyInstance) {
     reply.code(201);
     return serialised;
   });
+
+  /**
+   * Development only: serve a photo from in-memory storage, authorised by its
+   * signed, expiring link. With real storage the links point at the bucket and
+   * this route does not exist. Without it, photos in development were links to
+   * nowhere.
+   */
+  if (mediaStorage instanceof MemoryStorage) {
+    const memory = mediaStorage;
+    app.get("/media/:key", async (request, reply) => {
+      const { key } = z.object({ key: z.string() }).parse(request.params);
+      const q = z.object({ expires: z.coerce.number(), sig: z.string() }).parse(request.query);
+      if (!verifyMemoryLink(key, q.expires, q.sig)) throw forbidden("This link has expired.");
+      const object = memory.get(key);
+      if (!object) throw notFound("Media");
+      reply.header("Content-Type", object.contentType).header("Cache-Control", "private, max-age=60");
+      return reply.send(object.body);
+    });
+  }
 
   /**
    * Image upload. Kept separate from message creation so a slow upload on a

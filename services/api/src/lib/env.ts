@@ -20,6 +20,16 @@ const schema = z.object({
   /** Where account-setup links point. */
   PUBLIC_WEB_URL: z.string().default("https://partner.liefero.de"),
   ADMIN_WEB_URL: z.string().default("https://admin.liefero.de"),
+  /**
+   * Object storage for photos (S3-compatible, EU region). Without a bucket and
+   * keys, photos are kept in memory — development and tests only.
+   * S3_ENDPOINT is for non-AWS providers (Hetzner, IONOS), path-style.
+   */
+  S3_BUCKET: z.string().optional(),
+  S3_REGION: z.string().default("eu-central-1"),
+  S3_ENDPOINT: z.string().url().optional(),
+  S3_ACCESS_KEY_ID: z.string().optional(),
+  S3_SECRET_ACCESS_KEY: z.string().optional(),
   /** SMS for sign-in codes via seven.io (Germany). Without a key, kept in memory. */
   SEVEN_API_KEY: z.string().optional(),
   SMS_SENDER: z.string().max(11).default("Liefero"),

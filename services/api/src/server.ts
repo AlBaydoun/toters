@@ -18,6 +18,7 @@ import onboardingRoutes from "./modules/onboarding.js";
 import staffRoutes from "./modules/staff.js";
 import notificationRoutes from "./modules/notifications.js";
 import { runRetentionSweep } from "./modules/retention.js";
+import { runPointsExpiry } from "./modules/loyalty.js";
 import {
   withContext, installDefaultSpanSink, startMetricsFlush, stopMetricsFlush,
   flushMetrics, observe, increment,
@@ -182,6 +183,11 @@ function startRetentionWorker(app: Awaited<ReturnType<typeof Fastify>>, interval
       return null;
     });
     if (report) app.log.info({ report }, "retention sweep");
+    const expiry = await runPointsExpiry().catch((error) => {
+      app.log.error({ err: error }, "points expiry failed");
+      return null;
+    });
+    if (expiry) app.log.info({ expiry }, "points expiry");
   };
   const timer = setInterval(() => void run(), intervalMs);
   timer.unref?.();

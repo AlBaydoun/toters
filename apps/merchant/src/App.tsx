@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, isSignedIn, signOut, type StoreInfo } from "./lib/api";
+import { api, isSignedIn, signOut, staffRole, type StoreInfo } from "./lib/api";
 import { LoginScreen } from "./screens/LoginScreen";
 import { QueueScreen } from "./screens/QueueScreen";
 import { MenuScreen } from "./screens/MenuScreen";
 import { StatementScreen } from "./screens/StatementScreen";
 import { ApplyScreen } from "./screens/ApplyScreen";
 import { SetupScreen } from "./screens/SetupScreen";
+import { TeamScreen } from "./screens/TeamScreen";
 
 /** Read the setup token from the URL fragment once, then clear it from the address bar. */
 function takeSetupToken(): string | null {
@@ -15,7 +16,7 @@ function takeSetupToken(): string | null {
   return decodeURIComponent(match[1]!);
 }
 
-type Tab = "queue" | "menu" | "statement";
+type Tab = "queue" | "menu" | "statement" | "team";
 
 // Read once, at load. Reading it inside a state initialiser broke in React's
 // development mode, which runs initialisers twice: the first run cleared the
@@ -72,6 +73,8 @@ export default function App() {
     );
   }
 
+  const canManageTeam = staffRole() === "OWNER" || staffRole() === "MANAGER";
+
   return (
     <div style={{ minHeight: "100vh" }}>
       <header
@@ -82,13 +85,13 @@ export default function App() {
         }}
       >
         <strong style={{ flex: 1 }}>{store?.name ?? "Liefero Partner"}</strong>
-        {(["queue", "menu", "statement"] as Tab[]).map((t) => (
+        {(["queue", "menu", "statement", ...(canManageTeam ? ["team"] : [])] as Tab[]).map((t) => (
           <button
             key={t}
             className={tab === t ? "btn-primary" : "btn-secondary"}
             onClick={() => setTab(t)}
           >
-            {t === "queue" ? "Bestellungen" : t === "menu" ? "Speisekarte" : "Abrechnung"}
+            {t === "queue" ? "Bestellungen" : t === "menu" ? "Speisekarte" : t === "statement" ? "Abrechnung" : "Team"}
           </button>
         ))}
         <button
@@ -102,6 +105,7 @@ export default function App() {
       {tab === "queue" ? <QueueScreen store={store} onStoreChange={loadStore} /> : null}
       {tab === "menu" ? <MenuScreen /> : null}
       {tab === "statement" ? <StatementScreen /> : null}
+      {tab === "team" ? <TeamScreen /> : null}
     </div>
   );
 }

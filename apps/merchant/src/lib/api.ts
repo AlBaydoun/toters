@@ -6,9 +6,14 @@ export function isSignedIn() {
   return accessToken != null;
 }
 
+export function staffRole(): StaffRole | null {
+  return localStorage.getItem("merchantRole") as StaffRole | null;
+}
+
 export function signOut() {
   accessToken = null;
   localStorage.removeItem("merchantAccessToken");
+  localStorage.removeItem("merchantRole");
 }
 
 export class ApiError extends Error {
@@ -129,8 +134,15 @@ export const api = {
     });
     accessToken = result.accessToken;
     localStorage.setItem("merchantAccessToken", result.accessToken);
+    localStorage.setItem("merchantRole", result.staff.role);
     return result;
   },
+
+  staff: () => request<StaffMember[]>("/merchant/staff"),
+  inviteStaff: (body: { email: string; firstName: string; lastName?: string; role: StaffRole }) =>
+    request<{ id: string }>("/merchant/staff", { method: "POST", body: JSON.stringify(body) }),
+  updateStaff: (id: string, body: { role?: StaffRole; disabled?: boolean }) =>
+    request<{ id: string }>(`/merchant/staff/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
 
   orders: (scope: "live" | "today" | "history" = "live") =>
     request<QueueOrder[]>(`/merchant/orders?scope=${scope}`),
@@ -201,4 +213,11 @@ export interface PartnerApplication {
   contactEmail: string;
   contactPhone: string;
   selfCertification: true;
+}
+
+export type StaffRole = "OWNER" | "MANAGER" | "STAFF";
+
+export interface StaffMember {
+  id: string; email: string; firstName: string | null; lastName: string | null; role: StaffRole;
+  disabledAt: string | null; lastLoginAt: string | null; setUp: boolean; isYou: boolean;
 }

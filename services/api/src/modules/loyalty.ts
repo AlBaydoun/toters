@@ -1,6 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
+import { sendOnce, esc } from "../lib/mailer.js";
+import { notify } from "../lib/push.js";
+import { points } from "@liefero/shared";
 import { grantCredit } from "../lib/ledger.js";
 import { badRequest, notFound } from "../lib/errors.js";
 
@@ -22,7 +25,8 @@ const POINTS_PER_EUR = 10;
 const POINTS_PER_CENT_REDEEMED = 2;
 const MIN_REDEMPTION_POINTS = 400;
 /** Points expire after a year of account inactivity, disclosed in the T&Cs. */
-const POINTS_TTL_DAYS = 365;
+/** Three years; see points.ts for why not one. */
+const POINTS_TTL_DAYS = points.POINTS_LIFETIME_DAYS;
 
 const TIERS = [
   { name: "BRONZE", threshold: 0, bonusBps: 0 },
@@ -199,4 +203,76 @@ export async function awardOrderRewards(orderId: string) {
   });
 
   return { pointsAwarded: points, tier: tier.name };
+}
+
+/**
+ * Expire lapsed points, and warn customers a month ahead. Daily.
+ *
+ * Per account: lots and consumption are read under a row lock and the
+ * soonest-expiring-first allocation decides what lapses (points.ts), so a
+ * redemption racing the sweep cannot be double-counted. The reminder is sent
+ * once per account per month of expiry, deduplicated by the mailer's
+ * send-once record; the push rides on the same decision.
+ */
+export async function runPointsExpiry(now = new Date()) {
+  const soon = new Date(now.getTime() + points.EXPIRY_REMINDER_DAYS * 86_400_000);
+  const candidates = await prisma.loyaltyTransaction.findMany({
+    where: { points: { gt: 0 }, expiresAt: { lte: soon } },
+    select: { accountId: true },
+    distinct: ["accountId"],
+    take: 5000,
+  });
+  const report = { expiredPoints: 0, accounts: 0, reminded: 0 };
+
+  for (const { accountId } of candidates) {
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "LoyaltyAccount" WHERE id = ${accountId} FOR UPDATE`;
+      const rows = await tx.loyaltyTransaction.findMany({
+        where: { accountId },
+        select: { points: true, expiresAt: true, createdAt: true },
+      });
+      const consumed = rows.filter((r) => r.points < 0).reduce((sum, r) => sum - r.points, 0);
+      const state = points.expiryState(
+        rows.filter((r) => r.points > 0).map((r) => ({
+          points: r.points, expiresAt: r.expiresAt?.getTime() ?? null, createdAt: r.createdAt.getTime(),
+        })),
+        consumed,
+        now.getTime(),
+      );
+      if (state.expireNow > 0) {
+        await tx.loyaltyTransaction.create({ data: { accountId, points: -state.expireNow, reason: "EXPIRED" } });
+        await tx.loyaltyAccount.update({ where: { id: accountId }, data: { pointsBalance: { decrement: state.expireNow } } });
+      }
+      return state;
+    });
+    if (result.expireNow > 0) {
+      report.expiredPoints += result.expireNow;
+      report.accounts += 1;
+    }
+    if (result.expiringSoon && (await remindExpiry(accountId, result.expiringSoon))) report.reminded += 1;
+  }
+  return report;
+}
+
+async function remindExpiry(accountId: string, soon: { points: number; firstAt: number }) {
+  const account = await prisma.loyaltyAccount.findUnique({
+    where: { id: accountId },
+    select: { userId: true, user: { select: { email: true } } },
+  });
+  if (!account) return false;
+  const date = new Date(soon.firstAt);
+  const text =
+    `${soon.points} deiner Punkte verfallen ab dem ${date.toLocaleDateString("de-DE", { timeZone: "Europe/Berlin" })}. ` +
+    "Löse sie vorher in der App gegen Guthaben ein.";
+  const outcome = await sendOnce({
+    userId: account.userId,
+    kind: "POINTS_EXPIRY",
+    // One reminder per account per month in which points lapse.
+    dedupeKey: `points-expiry:${accountId}:${date.toISOString().slice(0, 7)}`,
+    to: account.user.email,
+    email: { subject: "Deine Punkte verfallen bald", text, html: `<p>${esc(text)}</p>` },
+  }).catch(() => "DUPLICATE" as const);
+  if (outcome === "DUPLICATE") return false;
+  await notify("CUSTOMER", account.userId, { title: "Punkte verfallen bald", body: text, data: { screen: "Bonus" } });
+  return true;
 }

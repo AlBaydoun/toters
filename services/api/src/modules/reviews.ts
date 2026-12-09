@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { badRequest, forbidden, notFound } from "../lib/errors.js";
-import { mediaStorage } from "../lib/media.js";
+import { mediaStorage } from "../lib/storage.js";
 
 /**
  * Reviews for the merchant and for the courier.

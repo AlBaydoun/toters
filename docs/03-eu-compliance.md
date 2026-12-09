@@ -379,3 +379,44 @@ Postgres that:
 - **No launch-waitlist signup.** Collecting emails to announce a launch is
   promotional and needs double opt-in; it is not built. Saved out-of-zone
   addresses already show where demand is.
+
+## 16. Points expiry, shop teams, photo storage, one shop declining
+
+- **Points lapse after three years (§307 BGB, §195 BGB).** A clause that lets
+  earned benefits vanish quickly can be an unreasonable disadvantage under
+  §307. Three years matches the standard limitation period, which is the
+  usual yardstick for vouchers. Redemptions use the oldest points first, so
+  nothing lapses while newer points are spent. A month before, the customer
+  gets an email and a push saying how many and when, once per month however
+  often the sweep runs. Lapsing is written as its own ledger line, never by
+  rewriting history.
+- **Shop teams (GDPR Art. 32).** A shop manages its own staff: owners invite
+  anyone, managers only counter staff, a shop always keeps an active owner,
+  and nobody can change their own role. Invitations are one-time links (only
+  a hash is stored, valid seven days). Disabling someone revokes their
+  sessions and is checked on every request, so a token in hand stops working
+  at once, which matters for people who handle customers' names and orders.
+- **Photos stay in the EU and are never public.** Doorstep and chat photos go
+  to an S3-compatible bucket in an EU region, reached only through signed
+  links that expire within the hour. Prefer an EU-owned provider (Hetzner, IONOS,
+  OVHcloud, Scaleway): a bucket in Frankfurt run by a US company is still
+  within reach of the US CLOUD Act, which a transfer impact assessment would
+  have to address. Production refuses to start without a bucket rather than
+  keep photos in memory. EXIF data, including GPS, is stripped before storage.
+- **One shop declining part of an order.** The customer agreed to one price
+  for everything. When a shop cannot supply its part, the order is
+  re-priced: its goods and the extra pickup fee leave the order, fees never
+  rise, the invoice split is redone so each shop's invoice still matches what
+  is charged, and credit that paid for removed goods returns to the wallet.
+  The amount only ever goes down, so the existing payment hold still covers
+  it and no new authentication is needed; only the lower amount is charged.
+  A shop that has accepted cannot drop out quietly (409). A shop that
+  declined loses access to the order and cannot swap its goods back in.
+- **Substitutions return credit.** Re-pricing after a substitution now gives
+  back credit that paid for removed goods. Before, the order got cheaper but
+  the credit was lost, which would have breached the wallet's rule that
+  purchased credit is always refundable (section 9).
+- **No re-pricing after the goods leave the shops.** Marking an item
+  unavailable is only possible while the order is being prepared or waits for
+  the courier. Afterwards a missing item is a complaint with a refund, never
+  a silent change to a payment already taken.

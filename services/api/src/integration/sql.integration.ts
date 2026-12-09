@@ -82,10 +82,30 @@ test("ST_Contains places a point in the right zone", { skip: !enabled }, async (
 });
 
 test("ST_DistanceSphere finds nearby active merchants with a real distance", { skip: !enabled }, async () => {
-  const near = await merchantsNear(51.34, 12.375, 6);
-  const ours = near.find((m) => m.id === merchantId);
-  assert.ok(ours, "the merchant 1 km away should be found");
-  assert.ok(Number(ours.distance_km) > 0.5 && Number(ours.distance_km) < 2);
+  // The search covers every shop in the database, and the other suites leave
+  // theirs in central Leipzig. A spot of its own, somewhere in rural Saxony,
+  // keeps this from depending on how many of those have piled up.
+  const latitude = 50.9 + Math.random() * 0.2;
+  const longitude = 13.0 + Math.random() * 0.3;
+  const lone = await prisma.merchant.create({
+    data: {
+      slug: `einsam-${suffix}`, name: `Dorfladen ${suffix}`, type: "GROCERY", status: "ACTIVE",
+      cityId, street: "Dorfstraße", houseNumber: "1", postalCode: "01000",
+      addressCity: "Sachsen", latitude, longitude,
+      legalName: "Test GmbH", legalAddress: "Sachsen", registrationNo: "HRB 2", vatId: "DE000000000",
+      contactEmail: `dorf-${suffix}@example.invalid`, contactPhone: "+49341000000",
+    },
+  });
+  try {
+    // One kilometre due north: a degree of latitude is about 111.2 km.
+    const near = await merchantsNear(latitude + 1 / 111.2, longitude, 6);
+    const ours = near.find((m) => m.id === lone.id);
+    assert.ok(ours, "the merchant 1 km away should be found");
+    assert.ok(Math.abs(Number(ours.distance_km) - 1) < 0.02, `distance ${ours.distance_km}`);
+    assert.equal((await merchantsNear(latitude + 7 / 111.2, longitude, 6)).some((m) => m.id === lone.id), false, "7 km is outside 6 km");
+  } finally {
+    await prisma.merchant.delete({ where: { id: lone.id } });
+  }
 });
 
 test("zone centroids compose the optional city filter correctly", { skip: !enabled }, async () => {

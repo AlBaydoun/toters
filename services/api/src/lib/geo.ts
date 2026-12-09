@@ -34,7 +34,7 @@ export async function merchantsNear(latitude: number, longitude: number, radiusK
             ST_MakePoint(m.longitude, m.latitude),
             ST_MakePoint(${longitude}, ${latitude})
           ) <= ${radiusKm * 1000}
-    ORDER BY distance_km ASC
+    ORDER BY distance_km ASC, m.id
     LIMIT 100
   `;
 }

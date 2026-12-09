@@ -1,11 +1,14 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
-import { badRequest, forbidden, notFound } from "../lib/errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../lib/errors.js";
+import { Prisma } from "@prisma/client";
+import { newToken, hash as hashToken, sendSetupLink } from "./onboarding.js";
 import { assertTransition, applyBps, type OrderStatus } from "@liefero/shared";
 import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { releaseOrderFunds } from "../lib/settlement.js";
+import { repriceWithoutShop } from "../lib/reprice.js";
 
 /**
  * The merchant console's API.
@@ -47,7 +50,11 @@ export default async function merchantRoutes(app: FastifyInstance) {
     // Mine either as the order's store or as one of the stores in a
     // multi-store basket.
     const mine = {
-      OR: [{ merchantId: request.merchantId! }, { fulfilments: { some: { merchantId: request.merchantId! } } }],
+      OR: [
+        { merchantId: request.merchantId!, multiStore: false },
+        // A part this shop declined is no longer its order to work on.
+        { fulfilments: { some: { merchantId: request.merchantId!, status: { not: "REJECTED" } } } },
+      ],
     };
     const where =
       scope === "live"
@@ -167,10 +174,17 @@ export default async function merchantRoutes(app: FastifyInstance) {
       })
       .parse(request.body);
 
-    // Either store of a multi-store basket can reject it, and it is rejected
-    // whole: delivering half of what someone ordered, with the fees for both,
-    // is not what they bought.
     const order = await orderOf(id, request.merchantId!);
+
+    // In a two-shop basket one shop declining removes only its own part: each
+    // shop sells its own goods under its own contract, and the other shop may
+    // already be cooking. The customer is told and keeps the right to cancel
+    // the rest under the normal policy. Only when no shop is left is the
+    // order rejected whole, below.
+    if (order.multiStore) {
+      const partial = await rejectShopPart(id, request.merchantId!, reason, request.userId ?? null);
+      if (partial) return partial;
+    }
 
     assertTransition(order.status as OrderStatus, "REJECTED", "MERCHANT");
 
@@ -231,6 +245,99 @@ export default async function merchantRoutes(app: FastifyInstance) {
     });
 
     return { status: updated.status, readyAt: updated.readyAt };
+  });
+
+  // -------------------------------------------------------------------------
+  // Staff — the shop manages its own team
+  // -------------------------------------------------------------------------
+
+  app.get("/merchant/staff", guard, async (request) => {
+    const me = await staffOf(request.userId!);
+    requireRole(request, me.role, ["OWNER", "MANAGER"]);
+    const rows = await prisma.merchantStaff.findMany({
+      where: { merchantId: request.merchantId! },
+      orderBy: { createdAt: "asc" },
+      select: { id: true, email: true, firstName: true, lastName: true, role: true, disabledAt: true, lastLoginAt: true, passwordHash: true },
+    });
+    // Whether someone has finished setting up, never the hash.
+    return rows.map(({ passwordHash, ...rest }) => ({ ...rest, setUp: passwordHash !== "!", isYou: rest.id === me.id }));
+  });
+
+  /**
+   * Invite a colleague. They get a one-time link to set their own password;
+   * nobody — not even the owner — ever chooses or sees it. Managers may add
+   * counter staff; only owners may add managers or owners.
+   */
+  app.post("/merchant/staff", guard, async (request, reply) => {
+    const me = await staffOf(request.userId!);
+    requireRole(request, me.role, ["OWNER", "MANAGER"]);
+    const body = z
+      .object({
+        email: z.string().email().max(200),
+        firstName: z.string().trim().min(1).max(80),
+        lastName: z.string().trim().max(80).optional(),
+        role: z.enum(["OWNER", "MANAGER", "STAFF"]),
+      })
+      .parse(request.body);
+    if (me.role !== "OWNER" && body.role !== "STAFF") throw forbidden("Only an owner can add managers or owners.");
+
+    const token = newToken();
+    const created = await prisma.$transaction(async (tx) => {
+      const staff = await tx.merchantStaff.create({
+        data: {
+          merchantId: request.merchantId!, email: body.email.toLowerCase(), passwordHash: "!",
+          firstName: body.firstName, lastName: body.lastName ?? null, role: body.role,
+        },
+      });
+      await tx.accountSetupToken.create({
+        data: { tokenHash: hashToken(token), kind: "MERCHANT_STAFF", subjectId: staff.id, expiresAt: new Date(Date.now() + 7 * 86_400_000) },
+      });
+      return staff;
+    }).catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        throw conflict("ACCOUNT_EXISTS", "Diese E-Mail-Adresse hat bereits ein Konto.");
+      }
+      throw error;
+    });
+    await sendSetupLink(created.email, created.firstName ?? "", token, "MERCHANT_STAFF", created.id);
+    reply.code(201);
+    return { id: created.id, email: created.email, role: created.role };
+  });
+
+  app.patch("/merchant/staff/:id", guard, async (request) => {
+    const me = await staffOf(request.userId!);
+    requireRole(request, me.role, ["OWNER", "MANAGER"]);
+    const { id } = z.object({ id: z.string() }).parse(request.params);
+    const body = z
+      .object({ role: z.enum(["OWNER", "MANAGER", "STAFF"]).optional(), disabled: z.boolean().optional() })
+      .parse(request.body);
+
+    const target = await prisma.merchantStaff.findFirst({ where: { id, merchantId: request.merchantId! } });
+    if (!target) throw notFound("Staff member");
+    if (target.id === me.id) throw badRequest("SELF_CHANGE", "Bitte eine andere Person mit Inhaberrechten darum bitten.");
+    if (me.role !== "OWNER" && (target.role !== "STAFF" || (body.role && body.role !== "STAFF"))) {
+      throw forbidden("Managers can only manage counter staff.");
+    }
+    const losesOwner = target.role === "OWNER" && (body.disabled || (body.role && body.role !== "OWNER"));
+    if (losesOwner) {
+      const owners = await prisma.merchantStaff.count({
+        where: { merchantId: request.merchantId!, role: "OWNER", disabledAt: null, id: { not: id } },
+      });
+      if (owners === 0) throw badRequest("LAST_OWNER", "Ein Geschäft braucht immer mindestens eine Person mit Inhaberrechten.");
+    }
+
+    const updated = await prisma.merchantStaff.update({
+      where: { id },
+      data: {
+        ...(body.role ? { role: body.role } : {}),
+        ...(body.disabled === true ? { disabledAt: new Date() } : body.disabled === false ? { disabledAt: null } : {}),
+      },
+      select: { id: true, role: true, disabledAt: true },
+    });
+    if (body.disabled) {
+      await prisma.refreshToken.updateMany({ where: { subjectId: id, actor: "MERCHANT", revokedAt: null }, data: { revokedAt: new Date() } });
+    }
+    return updated;
   });
 
   // -------------------------------------------------------------------------
@@ -577,7 +684,14 @@ function isFoodCategory(category: string): boolean {
 /** An order this store takes part in, as its store or one of a multi-store basket's. */
 async function orderOf(id: string, merchantId: string) {
   const order = await prisma.order.findFirst({
-    where: { id, OR: [{ merchantId }, { fulfilments: { some: { merchantId } } }] },
+    where: {
+      id,
+      OR: [
+        { merchantId, multiStore: false },
+        // A shop that declined its part of a multi-store order is out of it.
+        { fulfilments: { some: { merchantId, status: { not: "REJECTED" } } } },
+      ],
+    },
   });
   if (!order) throw notFound("Order");
   return order;
@@ -628,7 +742,8 @@ async function advanceFulfilment(
       data: to === "ACCEPTED" ? { status: "ACCEPTED", acceptedAt: now } : { status: "READY", readyAt: now },
     });
 
-    const parts = await tx.orderFulfilment.findMany({ where: { orderId } });
+    // A part another shop declined has left the order; it waits for nothing.
+    const parts = await tx.orderFulfilment.findMany({ where: { orderId, status: { not: "REJECTED" } } });
     const rank = { PENDING: 0, ACCEPTED: 1, READY: 2 } as Record<string, number>;
     const allThere = parts.every((p) => (rank[p.status] ?? -1) >= rank[to]!);
 
@@ -655,5 +770,47 @@ async function advanceFulfilment(
       fulfilmentStatus: to,
       waitingFor: parts.filter((p) => (rank[p.status] ?? -1) < rank[to]!).length,
     };
+  });
+}
+
+/**
+ * Remove one shop's part of a two-shop order. Returns null when it is the last
+ * shop still involved, so the caller rejects the order whole instead.
+ *
+ * Only a part not yet accepted can be declined: once a shop has accepted, the
+ * customer has been told it is being prepared.
+ */
+async function rejectShopPart(orderId: string, merchantId: string, reason: string, actorId: string | null) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const order = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { fulfilments: true } });
+    const mine = order.fulfilments.find((f) => f.merchantId === merchantId);
+    if (!mine) return null;
+    if (mine.status !== "PENDING") {
+      throw conflict("ALREADY_ACCEPTED", "Bereits angenommen. Bitte den Partner-Support kontaktieren.");
+    }
+    const others = order.fulfilments.filter((f) => f.id !== mine.id && f.status !== "REJECTED");
+    if (others.length === 0) return null;
+
+    const repriced = await repriceWithoutShop(tx, orderId, merchantId);
+    await tx.orderFulfilment.update({ where: { id: mine.id }, data: { status: "REJECTED" } });
+    await tx.orderEvent.create({
+      data: { orderId, status: order.status, actorType: "MERCHANT", actorId, metadata: { partialRejection: merchantId, reason } },
+    });
+    await emit(tx, "order.partially_rejected", { merchantId, reason, grandTotal: repriced.grandTotal }, {
+      aggregate: "order", aggregateId: orderId, correlationId: correlationId(), actorType: "MERCHANT", actorId,
+    });
+
+    // The shops still involved may all have accepted already: the order moves on.
+    let status = order.status;
+    if (order.status === "AWAITING_MERCHANT" && others.every((f) => f.status === "ACCEPTED" || f.status === "READY")) {
+      await tx.order.update({ where: { id: orderId }, data: { status: "PREPARING", acceptedAt: new Date() } });
+      await tx.orderEvent.create({ data: { orderId, status: "PREPARING", actorType: "SYSTEM", metadata: { multiStore: true } } });
+      await emit(tx, "order.accepted", { multiStore: true }, {
+        aggregate: "order", aggregateId: orderId, correlationId: correlationId(), actorType: "SYSTEM",
+      });
+      status = "PREPARING";
+    }
+    return { status, partial: true as const, grandTotal: repriced.grandTotal };
   });
 }

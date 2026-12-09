@@ -24,6 +24,7 @@ export type EventName =
   | "order.placed"
   | "order.accepted"
   | "order.rejected"
+  | "order.partially_rejected"
   | "order.ready"
   | "order.picked_up"
   | "order.delivered"

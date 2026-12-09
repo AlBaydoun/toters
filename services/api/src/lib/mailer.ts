@@ -1,4 +1,3 @@
-import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma.js";
 import { env } from "./env.js";
 import { breaker } from "./resilience.js";
@@ -81,27 +80,28 @@ export async function sendOnce(input: {
   to: string | null;
   email: Omit<OutgoingEmail, "to">;
 }): Promise<"SENT" | "SKIPPED" | "DUPLICATE"> {
+  // Claiming the key is an INSERT ... ON CONFLICT DO NOTHING: as atomic as
+  // catching the unique violation, without logging an error for every repeat
+  // (a daily reminder sweep repeats itself by design).
   if (!input.to) {
-    await prisma.outboundEmail
-      .create({
-        data: {
-          userId: input.userId, kind: input.kind, dedupeKey: input.dedupeKey,
-          to: "", subject: input.email.subject, status: "SKIPPED",
-        },
-      })
-      .catch(() => undefined);
+    await prisma.outboundEmail.createMany({
+      data: [{
+        userId: input.userId, kind: input.kind, dedupeKey: input.dedupeKey,
+        to: "", subject: input.email.subject, status: "SKIPPED",
+      }],
+      skipDuplicates: true,
+    });
     return "SKIPPED";
   }
 
-  try {
-    await prisma.outboundEmail.create({
-      data: {
-        userId: input.userId, kind: input.kind, dedupeKey: input.dedupeKey,
-        to: input.to, subject: input.email.subject, status: "SENDING",
-      },
-    });
-  } catch (error) {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
+  const claimed = await prisma.outboundEmail.createMany({
+    data: [{
+      userId: input.userId, kind: input.kind, dedupeKey: input.dedupeKey,
+      to: input.to, subject: input.email.subject, status: "SENDING",
+    }],
+    skipDuplicates: true,
+  });
+  if (claimed.count === 0) {
     // Already sent, or being sent. Only a recorded failure may be retried.
     const retry = await prisma.outboundEmail.updateMany({
       where: { dedupeKey: input.dedupeKey, status: "FAILED" },

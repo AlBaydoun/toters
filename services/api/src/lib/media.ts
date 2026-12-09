@@ -10,7 +10,8 @@
  * file that later gets attached to a support ticket. We strip it on ingest,
  * before the bytes are ever written.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { presign, signHeaders, sha256Hex, uriEncode, type Credentials } from "./s3.js";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 
@@ -197,8 +198,7 @@ export class MemoryStorage implements MediaStorage {
 
   async signedUrl(key: string, ttlSeconds: number) {
     const expires = Date.now() + ttlSeconds * 1000;
-    const signature = createHash("sha256").update(`${key}:${expires}`).digest("hex").slice(0, 16);
-    return `/v1/media/${encodeURIComponent(key)}?expires=${expires}&sig=${signature}`;
+    return `/v1/media/${encodeURIComponent(key)}?expires=${expires}&sig=${memoryLinkSignature(key, expires)}`;
   }
 
   async delete(key: string) {
@@ -210,4 +210,106 @@ export class MemoryStorage implements MediaStorage {
   }
 }
 
-export const mediaStorage = new MemoryStorage();
+/**
+ * S3-compatible object storage. Objects are private; the API hands out
+ * pre-signed GET links that expire, so a link copied out of the app stops
+ * working within minutes. Use an EU region, and preferably an EU-owned provider
+ * (Hetzner, IONOS) for photos of people's doorsteps: data in an EU region of a
+ * US company is still reachable under the US CLOUD Act.
+ */
+export class S3Storage implements MediaStorage {
+  private readonly host: string;
+  private readonly prefix: string;
+  private readonly protocol: "https" | "http";
+
+  constructor(
+    private bucket: string,
+    private credentials: Credentials,
+    endpoint?: string,
+  ) {
+    if (endpoint) {
+      // Path-style for providers other than AWS.
+      const url = new URL(endpoint);
+      this.host = url.host;
+      this.prefix = `/${bucket}`;
+      this.protocol = url.protocol === "http:" ? "http" : "https";
+    } else {
+      this.host = `${bucket}.s3.${credentials.region}.amazonaws.com`;
+      this.prefix = "";
+      this.protocol = "https";
+    }
+  }
+
+  private path(key: string) {
+    return `${this.prefix}/${key}`;
+  }
+
+  async put(key: string, body: Buffer, contentType: string) {
+    const headers = signHeaders({
+      method: "PUT", host: this.host, path: this.path(key), credentials: this.credentials,
+      headers: { "content-type": contentType }, payloadHash: sha256Hex(body),
+    });
+    const response = await fetch(`${this.protocol}://${this.host}${uriEncode(this.path(key), true)}`, {
+      method: "PUT", headers, body,
+    });
+    if (!response.ok) throw new Error(`Storage upload failed: ${response.status}`);
+  }
+
+  async signedUrl(key: string, ttlSeconds: number) {
+    return presign({
+      method: "GET", host: this.host, path: this.path(key), credentials: this.credentials,
+      expiresSeconds: ttlSeconds, protocol: this.protocol,
+    });
+  }
+
+  async delete(key: string) {
+    const headers = signHeaders({ method: "DELETE", host: this.host, path: this.path(key), credentials: this.credentials });
+    const response = await fetch(`${this.protocol}://${this.host}${uriEncode(this.path(key), true)}`, { method: "DELETE", headers });
+    // 404 is fine: deleting something already gone is the goal anyway.
+    if (!response.ok && response.status !== 404) throw new Error(`Storage delete failed: ${response.status}`);
+  }
+}
+
+export interface StorageSettings {
+  NODE_ENV: string;
+  S3_BUCKET?: string | undefined;
+  S3_REGION: string;
+  S3_ENDPOINT?: string | undefined;
+  S3_ACCESS_KEY_ID?: string | undefined;
+  S3_SECRET_ACCESS_KEY?: string | undefined;
+}
+
+/** S3 when configured; process memory only outside production. */
+export function createStorage(settings: StorageSettings): MediaStorage {
+  if (settings.S3_BUCKET && settings.S3_ACCESS_KEY_ID && settings.S3_SECRET_ACCESS_KEY) {
+    return new S3Storage(
+      settings.S3_BUCKET,
+      { accessKeyId: settings.S3_ACCESS_KEY_ID, secretAccessKey: settings.S3_SECRET_ACCESS_KEY, region: settings.S3_REGION },
+      settings.S3_ENDPOINT,
+    );
+  }
+  if (settings.NODE_ENV === "production") {
+    // Refuse to start rather than keep customers' photos in process memory.
+    throw new Error("S3_BUCKET, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required in production.");
+  }
+  return new MemoryStorage();
+}
+
+/**
+ * Development links are keyed with a secret that lives as long as the process,
+ * exactly as long as the photos in memory do. Without a key, anyone who
+ * learned an object's name could mint a link to it.
+ */
+const MEMORY_LINK_SECRET = randomBytes(32);
+
+function memoryLinkSignature(key: string, expires: number) {
+  return createHmac("sha256", MEMORY_LINK_SECRET).update(`${key}:${expires}`).digest("hex");
+}
+
+/** Verify a development link from MemoryStorage.signedUrl. */
+export function verifyMemoryLink(key: string, expires: number, sig: string, now = Date.now()) {
+  if (!Number.isFinite(expires) || expires < now) return false;
+  const expected = Buffer.from(memoryLinkSignature(key, expires));
+  const given = Buffer.from(sig);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}

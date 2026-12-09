@@ -48,6 +48,15 @@ export default fp(async (app: FastifyInstance) => {
     // Staff tokens are checked against the account on every request, on every
     // route — including those shared with other roles — so a disabled staff
     // member is locked out at once, not when their token runs out.
+    // Shop staff likewise: an owner disabling a former employee must cut them
+    // off now, not fifteen minutes later.
+    if (payload.actor === "MERCHANT") {
+      const staff = await prisma.merchantStaff.findUnique({
+        where: { id: payload.sub },
+        select: { disabledAt: true, merchantId: true },
+      });
+      if (!staff || staff.disabledAt || staff.merchantId !== payload.merchantId) throw unauthorized();
+    }
     if (payload.actor === "ADMIN") {
       const admin = await prisma.adminUser.findUnique({
         where: { id: payload.sub },
@@ -119,7 +128,7 @@ export async function assertOrderActor(request: FastifyRequest, orderId: string)
     where: { id: orderId },
     select: {
       id: true, merchantId: true, courierId: true, userId: true,
-      status: true, requiredAge: true, ageVerifiedAt: true,
+      status: true, requiredAge: true, ageVerifiedAt: true, multiStore: true,
     },
   });
   // Deliberately the same error as an ownership failure: distinguishing them
@@ -139,6 +148,17 @@ export async function assertOrderActor(request: FastifyRequest, orderId: string)
       })) > 0;
   }
 
+  // In a multi-store basket each shop acts through its own part of the order,
+  // whichever shop the order is filed under, and a shop that declined its
+  // part is out of it.
+  let shopOfRecord = order?.merchantId ?? null;
+  if (order && request.actorType === "MERCHANT" && order.multiStore) {
+    const part = await prisma.orderFulfilment.count({
+      where: { orderId, merchantId: request.merchantId ?? "", status: { not: "REJECTED" } },
+    });
+    shopOfRecord = part > 0 ? request.merchantId ?? null : null;
+  }
+
   const decision = authoriseOrderAction(
     {
       type: request.actorType ?? "CUSTOMER",
@@ -148,7 +168,7 @@ export async function assertOrderActor(request: FastifyRequest, orderId: string)
     },
     {
       userId: order.userId,
-      merchantId: order.merchantId,
+      merchantId: shopOfRecord,
       courierId: order.courierId,
       hasOpenAssignment,
     },

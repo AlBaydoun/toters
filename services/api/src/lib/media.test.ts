@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   ingestImage, sniffImageType, stripJpegMetadata, stripPngMetadata,
   MediaTooLargeError, UnsupportedMediaError, MAX_UPLOAD_BYTES,
+  createStorage, MemoryStorage, S3Storage, verifyMemoryLink,
 } from "./media.js";
 
 /**
@@ -112,4 +113,29 @@ test("identical images get distinct storage keys", () => {
   const a = ingestImage(jpegWithExif(), "image/jpeg");
   const b = ingestImage(jpegWithExif(), "image/jpeg");
   assert.notEqual(a.storageKey, b.storageKey);
+});
+
+test("storage: S3 when configured, memory only outside production", () => {
+  const s3 = { S3_BUCKET: "b", S3_ACCESS_KEY_ID: "k", S3_SECRET_ACCESS_KEY: "s", S3_REGION: "eu-central-1" };
+  assert.ok(createStorage({ NODE_ENV: "production", ...s3 }) instanceof S3Storage);
+  assert.ok(createStorage({ NODE_ENV: "development", S3_REGION: "eu-central-1" }) instanceof MemoryStorage);
+  assert.throws(() => createStorage({ NODE_ENV: "production", S3_REGION: "eu-central-1" }), /required in production/);
+  // Half a configuration is not a configuration.
+  assert.throws(() => createStorage({ NODE_ENV: "production", S3_REGION: "eu-central-1", S3_BUCKET: "b" }), /required in production/);
+});
+
+test("development photo links are keyed, expire, and cannot be minted from the name alone", async () => {
+  const store = new MemoryStorage();
+  const link = new URL(await store.signedUrl("chat/a.jpg", 60), "http://localhost");
+  const expires = Number(link.searchParams.get("expires"));
+  const sig = link.searchParams.get("sig")!;
+  assert.equal(verifyMemoryLink("chat/a.jpg", expires, sig), true);
+  assert.equal(verifyMemoryLink("chat/a.jpg", expires, sig, expires + 1), false, "expired");
+  assert.equal(verifyMemoryLink("chat/b.jpg", expires, sig), false, "another photo");
+  assert.equal(verifyMemoryLink("chat/a.jpg", expires + 60_000, sig), false, "a longer life");
+  // An unkeyed hash of the name and expiry, which anyone could compute.
+  const { createHash } = await import("node:crypto");
+  const guess = createHash("sha256").update(`chat/a.jpg:${expires}`).digest("hex");
+  assert.equal(verifyMemoryLink("chat/a.jpg", expires, guess), false);
+  assert.equal(verifyMemoryLink("chat/a.jpg", expires, guess.slice(0, 16)), false);
 });

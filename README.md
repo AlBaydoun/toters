@@ -27,7 +27,7 @@ packages/shared/     Pure domain logic: money, VAT, pricing, order FSM, wage rul
 services/api/        Fastify + Prisma + Postgres/PostGIS
 apps/mobile/         Expo React Native customer app (Android-first)
 apps/courier/        Courier app (scaffold)
-apps/merchant/       Merchant console (scaffold)
+apps/merchant/       Merchant console
 infra/               Local Postgres + Redis
 ```
 
@@ -57,17 +57,22 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 180 shared + 33 API unit tests
-npm run typecheck                  # API, customer app, courier app, merchant console
+npm test                           # 183 shared + 37 API unit tests
+npm run typecheck                  # API, customer app, courier app, merchant and admin consoles
 
-# Integration tests against a real PostGIS (44 tests: SQL, money, subscriptions,
+# Integration tests against a real PostGIS (51 tests: SQL, money, subscriptions,
 # referrals, recurring, group and multi-store orders, search, recommendations,
 # cards, delivery instructions, issue reports, receipts, onboarding, staff
-# accounts, push, sign-in codes)
+# accounts, push, sign-in codes, points expiry, shop teams, photo storage,
+# one shop declining its part of an order)
 export DATABASE_URL=postgresql://liefero:liefero@localhost:5432/liefero?schema=public
 npm run migrate:deploy -w @liefero/api
 NODE_ENV=test JWT_ACCESS_SECRET=dev-access-secret JWT_REFRESH_SECRET=dev-refresh-secret \
   npm run test:integration -w @liefero/api
+# The tests leave their shops behind. After many local runs, searches near the
+# test location start to return only the nearest 100 of them; CI always
+# starts from an empty database. To do the same locally (this wipes it):
+#   npm run test:integration:fresh -w @liefero/api
 ```
 
 CI runs all of the above on every push, plus a check that `schema.prisma` has
@@ -84,11 +89,19 @@ guards, dispatch scoring, PAngV unit pricing, JuSchG age rules.
 PostGIS discovery, catalog, cart, checkout, orders with live tracking, Butler,
 dispatch with recorded decision reasons, payments, loyalty and punch cards,
 grocery substitutions, courier shifts and payroll, age verification, GDPR
-data-subject rights, retention sweep.
+data-subject rights, retention sweep. Points lapse after three years, oldest
+first, with an email and push a month before; photos go to an S3-compatible
+bucket.
 
 **Merchant console** (`apps/merchant`) — live order queue with accept/reject and
 prep-time capture, the LMIV allergen editor that unblocks selling, availability
 toggles, store pause, and a statement showing commission as an explicit line.
+Owners and managers invite their own team (managers only counter staff; a shop
+always keeps an owner), and disabling someone ends their session at once. In a
+multi-store basket a shop can decline its own part: its items leave the order,
+the extra pickup fee goes, fees never rise, surplus credit returns to the
+wallet, and the order carries on with the other shop. Only when the last shop
+declines is the whole order rejected.
 
 **Customer app** (`apps/mobile`) — discovery, checkout with the full price and
 VAT breakdown, live map tracking, order chat with photos, Butler.
@@ -260,21 +273,32 @@ Finishing the remaining items surfaced more:
 - **There was no way for staff to sign in.** Admin endpoints were reachable
   only with hand-made tokens.
 
+Closing the smaller gaps surfaced more:
+
+- **Credit could vanish when an item was substituted.** Re-pricing an order
+  lowered what it cost but never returned the credit that had paid for the
+  removed goods.
+- **A shop in a multi-store basket could act on the other shop's goods**, and
+  the second shop could not act on its own: order access checked only the
+  shop the order was filed under.
+- **Items could be marked unavailable after delivery**, re-pricing an order
+  whose payment had already been taken.
+- **Development photo links could be forged.** They were signed with a plain
+  hash of the file name and expiry, which anyone could compute.
+- **Group-order shares came back in arbitrary order**, because participants
+  were loaded without a sort.
+
 ## Not built
 
 - Voice calling — chat covers the need; a bridged-number call path is not built
-- Media storage is in-memory (`MemoryStorage`); swap in an S3-compatible
-  EU-region bucket before any real use
-- Points expiry is recorded per transaction but nothing sweeps expired points yet
-- Merchant staff invite/management UI — accounts are created by seed or ops
 - Wallet credit cannot be used on group orders yet. Shares are card-only, so an
   unwind never has to return several people's credit at once.
-- Store-side partial rejection in a multi-store basket: either shop rejecting
-  cancels the whole order
 - Live provider accounts. Email (Brevo), SMS (seven.io) and push (Expo) are
   written against each provider's documented API but none has been run
   against a live account. Without keys they keep messages in memory, which is
   what the tests check. Push also needs an Expo project id (`eas init`).
+  Photo storage is the same: the S3 client is checked against AWS's published
+  signing examples, not yet against a live bucket.
 - The legal entity details printed on Liefero's own invoices are placeholders
   (`LEGAL_ENTITY_*`) until the company exists.
 

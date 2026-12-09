@@ -166,7 +166,7 @@ export async function runDispatchRound(cityId: string) {
         // An order with a live offer is already being decided on.
         assignments: { none: { status: { in: ["OFFERED", "ACCEPTED"] } } },
       },
-      include: { merchant: true, address: true, fulfilments: { include: { merchant: true } } },
+      include: { merchant: true, address: true, fulfilments: { where: { status: { not: "REJECTED" } }, include: { merchant: true } } },
       take: 200,
     }),
     prisma.courierShift.findMany({
@@ -341,7 +341,7 @@ async function currentRoute(
 
   const active = await prisma.order.findMany({
     where: { courierId, status: { in: ["PREPARING", "AWAITING_COURIER", "OUT_FOR_DELIVERY"] } },
-    select: { id: true, pickedUpAt: true, fulfilments: { select: { merchantId: true, pickedUpAt: true } } },
+    select: { id: true, pickedUpAt: true, fulfilments: { where: { status: { not: "REJECTED" } }, select: { merchantId: true, pickedUpAt: true } } },
   });
   if (active.length === 0) return { position, now: nowMs, stops: [], orders: [] };
 

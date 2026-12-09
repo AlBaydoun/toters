@@ -18,6 +18,8 @@ import {
 } from "@liefero/shared";
 
 const psp = createPsp();
+/** Host first, then guests in the order they joined: a stable order for shares. */
+const JOIN_ORDER = [{ createdAt: "asc" as const }, { id: "asc" as const }];
 
 /**
  * Group orders: one basket, one delivery, everyone pays their own share.
@@ -404,7 +406,7 @@ type GroupRow = Prisma.GroupOrderGetPayload<{ include: { participants: { include
 async function membership(id: string, userId: string) {
   const groupRow = await prisma.groupOrder.findUnique({
     where: { id },
-    include: { participants: { include: { items: true } } },
+    include: { participants: { include: { items: true }, orderBy: JOIN_ORDER } },
   });
   const me = groupRow?.participants.find((p) => p.userId === userId && p.status !== "LEFT");
   if (!groupRow || !me) throw notFound("Group order");

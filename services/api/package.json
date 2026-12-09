@@ -12,6 +12,7 @@
     "seed": "tsx prisma/seed.ts",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/**/*.test.js",
     "test:integration": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/integration/*.integration.js",
+    "test:integration:fresh": "prisma migrate reset --force --skip-seed && npm run test:integration",
     "migrate:deploy": "prisma migrate deploy",
     "admin:create": "tsx scripts/create-admin.ts"
   },
