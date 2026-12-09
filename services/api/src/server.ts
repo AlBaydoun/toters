@@ -17,6 +17,7 @@ import emailRoutes from "./modules/emails.js";
 import onboardingRoutes from "./modules/onboarding.js";
 import staffRoutes from "./modules/staff.js";
 import notificationRoutes from "./modules/notifications.js";
+import callRoutes from "./modules/calls.js";
 import { runRetentionSweep } from "./modules/retention.js";
 import { runPointsExpiry } from "./modules/loyalty.js";
 import {
@@ -365,6 +366,7 @@ export async function buildServer() {
   await app.register(onboardingRoutes, { prefix: "/v1" });
   await app.register(staffRoutes, { prefix: "/v1" });
   await app.register(notificationRoutes, { prefix: "/v1" });
+  await app.register(callRoutes, { prefix: "/v1" });
 
   return app;
 }

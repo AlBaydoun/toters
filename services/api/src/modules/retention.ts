@@ -28,6 +28,8 @@ export const RETENTION = {
   rejectedApplicationDays: 180,
   /** Used or expired account-setup links. */
   setupTokenDays: 7,
+  /** One-time call codes. They never held a phone number; a day covers any delivery. */
+  callCodeDays: 1,
   /** Orders: §147 AO. Not swept here — this is a floor, not a ceiling. */
   orderYears: 10,
 } as const;
@@ -55,7 +57,7 @@ export async function runRetentionSweep(now = new Date()) {
 
   const chat = await purgeExpiredChat(now);
 
-  const [notes, merchantApps, courierApps, setupTokens] = await Promise.all([
+  const [notes, merchantApps, courierApps, setupTokens, callCodes] = await Promise.all([
     prisma.order.updateMany({
       where: { dropoffNote: { not: null }, createdAt: { lt: cutoff(RETENTION.dropoffNoteDays) } },
       data: { dropoffNote: null },
@@ -74,6 +76,7 @@ export async function runRetentionSweep(now = new Date()) {
         ],
       },
     }),
+    prisma.callCode.deleteMany({ where: { createdAt: { lt: cutoff(RETENTION.callCodeDays) } } }),
   ]);
 
   return {
@@ -86,5 +89,6 @@ export async function runRetentionSweep(now = new Date()) {
     dropoffNotes: notes.count,
     rejectedApplications: merchantApps.count + courierApps.count,
     setupTokens: setupTokens.count,
+    callCodes: callCodes.count,
   };
 }

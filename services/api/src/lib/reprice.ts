@@ -1,5 +1,7 @@
 import { apportion, calculateVat, multiStore, type VatCategory } from "@liefero/shared";
+import type { Prisma } from "@prisma/client";
 import { restoreSpentCredit, type Tx } from "./ledger.js";
+import { readGroupShares } from "./parties.js";
 
 /**
  * Re-pricing an order after it has shrunk: substitutions removed items, or one
@@ -18,8 +20,16 @@ import { restoreSpentCredit, type Tx } from "./ledger.js";
  * This was missing: when a substitution took an order below the credit spent
  * on it, the total clamped at zero and the difference was simply lost.
  */
-export async function settleCredit(tx: Tx, order: { id: string; userId: string; creditApplied: number }, beforeCredit: number) {
+export async function settleCredit(
+  tx: Tx,
+  order: { id: string; userId: string; creditApplied: number; groupShares?: Prisma.JsonValue | null },
+  beforeCredit: number,
+) {
   const newCredit = Math.min(order.creditApplied, Math.max(0, beforeCredit));
+  // On a group order the credit belongs to several people and the order owner
+  // is only one of them. Nothing is returned here; delivery settles each
+  // person's credit against their own share of the final total.
+  if (readGroupShares(order.groupShares)) return newCredit;
   if (newCredit < order.creditApplied) {
     const spent = await tx.creditEntry.aggregate({
       where: { orderId: order.id, userId: order.userId, reason: "SPEND" },

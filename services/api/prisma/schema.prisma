@@ -30,17 +30,17 @@ enum CountryCode {
 }
 
 model City {
-  id          String       @id @default(cuid())
-  country     CountryCode
-  name        String
-  slug        String       @unique
-  timezone    String       @default("Europe/Berlin")
-  isLive      Boolean      @default(false)
-  launchedAt  DateTime?
-  zones       DeliveryZone[]
-  merchants   Merchant[]
-  couriers    Courier[]
-  createdAt   DateTime     @default(now())
+  id         String         @id @default(cuid())
+  country    CountryCode
+  name       String
+  slug       String         @unique
+  timezone   String         @default("Europe/Berlin")
+  isLive     Boolean        @default(false)
+  launchedAt DateTime?
+  zones      DeliveryZone[]
+  merchants  Merchant[]
+  couriers   Courier[]
+  createdAt  DateTime       @default(now())
 
   @@index([country, isLive])
 }
@@ -48,20 +48,20 @@ model City {
 /// A delivery zone is a polygon. "Which stores serve this address" is a spatial
 /// query (ST_Contains) — doing it in application code is a mistake you make once.
 model DeliveryZone {
-  id                String   @id @default(cuid())
+  id                String     @id @default(cuid())
   cityId            String
-  city              City     @relation(fields: [cityId], references: [id])
+  city              City       @relation(fields: [cityId], references: [id])
   name              String
   /// WKT polygon, SRID 4326. Queried via raw PostGIS.
   boundaryWkt       String
   /// Base delivery fee for this zone, gross cents.
-  baseDeliveryFee   Int      @default(349)
+  baseDeliveryFee   Int        @default(349)
   /// Free-delivery basket threshold, gross cents. Null = never free.
   freeDeliveryAbove Int?
-  minimumBasket     Int      @default(1000)
-  isActive          Boolean  @default(true)
+  minimumBasket     Int        @default(1000)
+  isActive          Boolean    @default(true)
   merchants         Merchant[]
-  createdAt         DateTime @default(now())
+  createdAt         DateTime   @default(now())
 
   @@index([cityId, isActive])
 }
@@ -78,63 +78,63 @@ enum Locale {
 }
 
 model User {
-  id                String    @id @default(cuid())
-  email             String?   @unique
-  phone             String?   @unique
-  emailVerifiedAt   DateTime?
-  phoneVerifiedAt   DateTime?
-  passwordHash      String?
-  firstName         String?
-  lastName          String?
-  locale            Locale    @default(de)
+  id               String     @id @default(cuid())
+  email            String?    @unique
+  phone            String?    @unique
+  emailVerifiedAt  DateTime?
+  phoneVerifiedAt  DateTime?
+  passwordHash     String?
+  firstName        String?
+  lastName         String?
+  locale           Locale     @default(de)
   /// Self-declared DOB, used to pre-gate age-restricted baskets. The binding
   /// check is always the courier's physical ID verification at handover.
-  dateOfBirth       DateTime?
+  dateOfBirth      DateTime?
   /// Platform credit ("Guthaben"), gross cents. Grocery refunds land here.
   /// Split so refundability and expiry can be reasoned about separately.
   /// creditBalance stays as the spendable total = purchased + granted.
-  creditBalance     Int       @default(0)
-  purchasedBalance  Int       @default(0)
-  grantedBalance    Int       @default(0)
-  status            UserStatus @default(ACTIVE)
+  creditBalance    Int        @default(0)
+  purchasedBalance Int        @default(0)
+  grantedBalance   Int        @default(0)
+  status           UserStatus @default(ACTIVE)
 
   // GDPR
-  anonymisedAt      DateTime?
+  anonymisedAt        DateTime?
   deletionRequestedAt DateTime?
 
-  addresses         Address[]
-  orders            Order[]
-  carts             Cart[]
-  paymentMethods    PaymentMethod[]
-  consents          ConsentRecord[]
-  dataRequests      DataRequest[]
-  loyaltyAccount    LoyaltyAccount?
-  punchCards        PunchCard[]
-  promoRedemptions  PromoRedemption[]
-  reviews           Review[]
-  devices           Device[]
-  creditEntries     CreditEntry[]
-  cashbackAwards    CashbackAward[]
-  topUps            TopUp[]
-  lateTips          LateTip[]
-  deviceLinks       DeviceAccount[]
-  riskAssessments   RiskAssessment[]
+  addresses                   Address[]
+  orders                      Order[]
+  carts                       Cart[]
+  paymentMethods              PaymentMethod[]
+  consents                    ConsentRecord[]
+  dataRequests                DataRequest[]
+  loyaltyAccount              LoyaltyAccount?
+  punchCards                  PunchCard[]
+  promoRedemptions            PromoRedemption[]
+  reviews                     Review[]
+  devices                     Device[]
+  creditEntries               CreditEntry[]
+  cashbackAwards              CashbackAward[]
+  topUps                      TopUp[]
+  lateTips                    LateTip[]
+  deviceLinks                 DeviceAccount[]
+  riskAssessments             RiskAssessment[]
   /// The code this customer shares. Unique, and free of characters people confuse.
-  referralCode      String?    @unique
-  subscriptions     Subscription[]
-  groupOrdersHosted GroupOrder[] @relation("GroupOrdersHosted")
-  groupParticipations GroupParticipant[]
-  recurringOrders   RecurringOrder[]
-  referralsMade     Referral[] @relation("ReferralsMade")
-  referralReceived  Referral?  @relation("ReferralReceived")
-  refreshTokens     RefreshToken[]
-  supportCases      SupportCase[]
+  referralCode                String?            @unique
+  subscriptions               Subscription[]
+  groupOrdersHosted           GroupOrder[]       @relation("GroupOrdersHosted")
+  groupParticipations         GroupParticipant[]
+  recurringOrders             RecurringOrder[]
+  referralsMade               Referral[]         @relation("ReferralsMade")
+  referralReceived            Referral?          @relation("ReferralReceived")
+  refreshTokens               RefreshToken[]
+  supportCases                SupportCase[]
   /// GDPR Art. 21 objection to recommendations drawn from their own orders.
   /// Off means only the non-personal "popular near you" list (DSA Art. 27).
-  personalisedRecommendations Boolean @default(true)
+  personalisedRecommendations Boolean            @default(true)
 
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([status])
 }
@@ -148,27 +148,27 @@ enum UserStatus {
 /// Structured German addressing. Unlike map-pin markets, the street address is the
 /// source of truth and the geo pin is a refinement — not the other way round.
 model Address {
-  id            String   @id @default(cuid())
-  userId        String
-  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  label         String?
-  street        String
-  houseNumber   String
-  addressLine2  String?
+  id           String      @id @default(cuid())
+  userId       String
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label        String?
+  street       String
+  houseNumber  String
+  addressLine2 String?
   /// German apartment blocks need these or the courier cannot complete.
-  floor         String?
-  entryCode     String?
-  careOf        String?
-  postalCode    String
-  city          String
-  country       CountryCode @default(DE)
-  latitude      Float
-  longitude     Float
+  floor        String?
+  entryCode    String?
+  careOf       String?
+  postalCode   String
+  city         String
+  country      CountryCode @default(DE)
+  latitude     Float
+  longitude    Float
   /// Free-text note to the courier ("Hinterhof, zweiter Eingang").
-  deliveryNote  String?
-  isDefault     Boolean  @default(false)
-  orders        Order[]
-  createdAt     DateTime @default(now())
+  deliveryNote String?
+  isDefault    Boolean     @default(false)
+  orders       Order[]
+  createdAt    DateTime    @default(now())
 
   @@index([userId])
   @@index([postalCode])
@@ -179,7 +179,7 @@ model Address {
 /// required foreign key to User, so merchant and courier sign-in failed
 /// outright, and refresh reissued every session as a customer's.
 model RefreshToken {
-  id         String   @id @default(cuid())
+  id         String    @id @default(cuid())
   /// The token's subject: a user, merchant staff member, courier or admin.
   subjectId  String
   /// CUSTOMER | MERCHANT | COURIER | ADMIN
@@ -188,38 +188,38 @@ model RefreshToken {
   courierId  String?
   /// Set for customers only, so deleting the account deletes its sessions.
   userId     String?
-  user       User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  tokenHash  String   @unique
+  user       User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
   expiresAt  DateTime
   revokedAt  DateTime?
-  createdAt  DateTime @default(now())
+  createdAt  DateTime  @default(now())
 
   @@index([userId])
   @@index([subjectId])
 }
 
 model OtpChallenge {
-  id          String   @id @default(cuid())
+  id          String    @id @default(cuid())
   destination String
   channel     String
   codeHash    String
-  attempts    Int      @default(0)
+  attempts    Int       @default(0)
   consumedAt  DateTime?
   /// Retention: 15 minutes. Swept by the retention job.
   expiresAt   DateTime
-  createdAt   DateTime @default(now())
+  createdAt   DateTime  @default(now())
 
   @@index([destination])
 }
 
 model Device {
-  id           String   @id @default(cuid())
-  userId       String
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  pushToken    String   @unique
-  platform     String
-  appVersion   String?
-  lastSeenAt   DateTime @default(now())
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pushToken  String   @unique
+  platform   String
+  appVersion String?
+  lastSeenAt DateTime @default(now())
 
   @@index([userId])
 }
@@ -246,60 +246,60 @@ enum MerchantStatus {
 }
 
 model Merchant {
-  id              String         @id @default(cuid())
-  slug            String         @unique
-  name            String
-  type            MerchantType
-  description     String?
-  logoUrl         String?
-  coverUrl        String?
-  status          MerchantStatus @default(PENDING_VERIFICATION)
+  id          String         @id @default(cuid())
+  slug        String         @unique
+  name        String
+  type        MerchantType
+  description String?
+  logoUrl     String?
+  coverUrl    String?
+  status      MerchantStatus @default(PENDING_VERIFICATION)
 
-  cityId          String
-  city            City           @relation(fields: [cityId], references: [id])
-  zoneId          String?
-  zone            DeliveryZone?  @relation(fields: [zoneId], references: [id])
+  cityId String
+  city   City          @relation(fields: [cityId], references: [id])
+  zoneId String?
+  zone   DeliveryZone? @relation(fields: [zoneId], references: [id])
 
-  street          String
-  houseNumber     String
-  postalCode      String
-  addressCity     String
-  country         CountryCode    @default(DE)
-  latitude        Float
-  longitude       Float
+  street      String
+  houseNumber String
+  postalCode  String
+  addressCity String
+  country     CountryCode @default(DE)
+  latitude    Float
+  longitude   Float
 
   // --- DSA Art. 30 trader traceability. Non-nullable by design: a merchant
   // --- cannot go live without these.
-  legalName       String
-  legalAddress    String
-  registrationNo  String         // Handelsregisternummer
-  vatId           String         // USt-IdNr.
-  contactEmail    String
-  contactPhone    String
-  verifiedAt      DateTime?
+  legalName      String
+  legalAddress   String
+  registrationNo String // Handelsregisternummer
+  vatId          String // USt-IdNr.
+  contactEmail   String
+  contactPhone   String
+  verifiedAt     DateTime?
 
   /// Commission in basis points (2000 = 20%).
-  commissionBps   Int            @default(2000)
+  commissionBps  Int   @default(2000)
   /// Rolling prep-time estimate in seconds. Restaurants and grocery differ wildly;
   /// a global constant is the top cause of couriers idling at counters.
-  avgPrepSeconds  Int            @default(900)
-  minimumBasket   Int?
-  ratingAvg       Float          @default(0)
-  ratingCount     Int            @default(0)
+  avgPrepSeconds Int   @default(900)
+  minimumBasket  Int?
+  ratingAvg      Float @default(0)
+  ratingCount    Int   @default(0)
 
-  openingHours    OpeningHours[]
-  staff           MerchantStaff[]
-  categories      Category[]
-  products        Product[]
-  orders          Order[]
-  reviews         Review[]
-  punchCards      PunchCard[]
+  openingHours      OpeningHours[]
+  staff             MerchantStaff[]
+  categories        Category[]
+  products          Product[]
+  orders            Order[]
+  reviews           Review[]
+  punchCards        PunchCard[]
   cashbackCampaigns CashbackCampaign[]
-  groupOrders     GroupOrder[]
-  recurringOrders RecurringOrder[]
-  fulfilments     OrderFulfilment[]
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  groupOrders       GroupOrder[]
+  recurringOrders   RecurringOrder[]
+  fulfilments       OrderFulfilment[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
   @@index([cityId, status])
   @@index([type, status])
@@ -339,8 +339,8 @@ model OpeningHours {
   merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
   /// 0 = Monday .. 6 = Sunday (ISO, matching German convention)
   weekday    Int
-  opensAt    String   // "09:00"
-  closesAt   String   // "22:30"
+  opensAt    String // "09:00"
+  closesAt   String // "22:30"
 
   @@index([merchantId, weekday])
 }
@@ -384,20 +384,20 @@ enum Additive {
 }
 
 enum VatCategory {
-  FOOD_REDUCED      // 7%  — groceries, delivered prepared food
+  FOOD_REDUCED // 7%  — groceries, delivered prepared food
   BEVERAGE_STANDARD // 19% — soft drinks, beer, wine, spirits, mineral water
-  GOODS_STANDARD    // 19% — retail, electronics, non-food
-  SERVICE_STANDARD  // 19% — service fee
+  GOODS_STANDARD // 19% — retail, electronics, non-food
+  SERVICE_STANDARD // 19% — service fee
 }
 
 /// Pfand under VerpackG. Amount resolved from the scheme, not stored per product,
 /// so a statutory change is a one-line update.
 enum DepositScheme {
   NONE
-  ONE_WAY_025      // €0.25 single-use
-  REUSABLE_008     // €0.08
-  REUSABLE_015     // €0.15
-  CRATE_150        // €1.50
+  ONE_WAY_025 // €0.25 single-use
+  REUSABLE_008 // €0.08
+  REUSABLE_015 // €0.15
+  CRATE_150 // €1.50
 }
 
 model Category {
@@ -413,11 +413,11 @@ model Category {
 }
 
 model Product {
-  id             String        @id @default(cuid())
-  merchantId     String
-  merchant       Merchant      @relation(fields: [merchantId], references: [id], onDelete: Cascade)
-  categoryId     String?
-  category       Category?     @relation(fields: [categoryId], references: [id])
+  id         String    @id @default(cuid())
+  merchantId String
+  merchant   Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  categoryId String?
+  category   Category? @relation(fields: [categoryId], references: [id])
 
   name           String
   nameEn         String?
@@ -427,60 +427,60 @@ model Product {
   price          Int
   /// Struck-through reference price for promos, gross cents.
   compareAtPrice Int?
-  vatCategory    VatCategory   @default(FOOD_REDUCED)
+  vatCategory    VatCategory @default(FOOD_REDUCED)
 
   // --- PAngV Grundpreis: mandatory unit price for goods sold by weight/volume.
   /// Content amount in base units (grams or millilitres).
-  contentAmount  Int?
+  contentAmount Int?
   /// "g" | "ml" | "kg" | "l" | "piece"
-  contentUnit    String?
+  contentUnit   String?
 
-  depositScheme  DepositScheme @default(NONE)
+  depositScheme DepositScheme @default(NONE)
   /// JuSchG: 16 = beer/wine, 18 = spirits/tobacco. Null = unrestricted.
-  minimumAge     Int?
+  minimumAge    Int?
 
-  allergens             Allergen[]
-  additives             Additive[]
+  allergens            Allergen[]
+  additives            Additive[]
   /// Hard gate: checkout REJECTS food baskets where this is false. Cheaper to
   /// lose the order than to take a Bußgeld under LMIV.
-  allergenDataComplete  Boolean  @default(false)
-  nutriScore            String?
+  allergenDataComplete Boolean    @default(false)
+  nutriScore           String?
 
-  isAvailable    Boolean       @default(true)
-  stockCount     Int?
-  optionGroups   OptionGroup[]
-  cartItems      CartItem[]
-  orderItems     OrderItem[]
-  groupItems     GroupItem[]
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  isAvailable  Boolean       @default(true)
+  stockCount   Int?
+  optionGroups OptionGroup[]
+  cartItems    CartItem[]
+  orderItems   OrderItem[]
+  groupItems   GroupItem[]
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
 
   @@index([merchantId, isAvailable])
   @@index([categoryId])
 }
 
 model OptionGroup {
-  id         String   @id @default(cuid())
-  productId  String
-  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
-  name       String
-  minSelect  Int      @default(0)
-  maxSelect  Int      @default(1)
-  sortOrder  Int      @default(0)
-  options    Option[]
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name      String
+  minSelect Int      @default(0)
+  maxSelect Int      @default(1)
+  sortOrder Int      @default(0)
+  options   Option[]
 
   @@index([productId])
 }
 
 model Option {
-  id            String          @id @default(cuid())
+  id            String            @id @default(cuid())
   groupId       String
-  group         OptionGroup     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  group         OptionGroup       @relation(fields: [groupId], references: [id], onDelete: Cascade)
   name          String
   /// Gross price delta in cents; may be negative.
-  priceDelta    Int             @default(0)
+  priceDelta    Int               @default(0)
   allergens     Allergen[]
-  isAvailable   Boolean         @default(true)
+  isAvailable   Boolean           @default(true)
   cartItemOpts  CartItemOption[]
   orderItemOpts OrderItemOption[]
 
@@ -557,95 +557,100 @@ enum FulfilmentMode {
 }
 
 model Order {
-  id             String        @id @default(cuid())
+  id        String      @id @default(cuid())
   /// Human-facing reference, e.g. "LF-7Q4M2K".
-  reference      String        @unique
-  type           OrderType     @default(MARKETPLACE)
-  status         OrderStatus   @default(DRAFT)
+  reference String      @unique
+  type      OrderType   @default(MARKETPLACE)
+  status    OrderStatus @default(DRAFT)
 
-  userId         String
-  user           User          @relation(fields: [userId], references: [id])
-  merchantId     String?
-  merchant       Merchant?     @relation(fields: [merchantId], references: [id])
-  addressId      String
-  address        Address       @relation(fields: [addressId], references: [id])
-  courierId      String?
-  courier        Courier?      @relation(fields: [courierId], references: [id])
+  userId     String
+  user       User      @relation(fields: [userId], references: [id])
+  merchantId String?
+  merchant   Merchant? @relation(fields: [merchantId], references: [id])
+  addressId  String
+  address    Address   @relation(fields: [addressId], references: [id])
+  courierId  String?
+  courier    Courier?  @relation(fields: [courierId], references: [id])
 
   fulfilmentMode FulfilmentMode @default(ASAP)
   /// Start of the booked 1-hour slot for SCHEDULED orders.
   scheduledFor   DateTime?
 
   // --- Money. All gross cents. See packages/shared/src/pricing.ts.
-  itemsSubtotal    Int
-  deliveryFee      Int
-  serviceFee       Int
-  depositTotal     Int        @default(0)
-  discountTotal    Int        @default(0)
-  creditApplied    Int        @default(0)
-  tipAmount        Int        @default(0)
-  grandTotal       Int
+  itemsSubtotal Int
+  deliveryFee   Int
+  serviceFee    Int
+  depositTotal  Int  @default(0)
+  discountTotal Int  @default(0)
+  creditApplied Int  @default(0)
+  tipAmount     Int  @default(0)
+  grandTotal    Int
   /// Per-rate VAT breakdown, e.g. {"700": 214, "1900": 561}. §14 UStG requires
   /// rates to be shown separately on the invoice.
-  vatBreakdown     Json
+  vatBreakdown  Json
 
   /// Items from more than one shop in one delivery.
-  multiStore       Boolean    @default(false)
+  multiStore          Boolean    @default(false)
   /// What Liefero Plus saved on this order, frozen at checkout:
   /// { deliveryFeeWaived, serviceFeeDiscount }. Recomputing later is impossible —
   /// the fee depended on demand and distance at that moment.
   subscriptionSavings Json?
   /// Set when this order belongs to a group basket.
-  groupOrderId     String?
+  groupOrderId        String?
+  /// Who owes what on a group order, frozen when it is placed:
+  /// [{ participantId, userId, share, credit }]. Settlement works person by
+  /// person from this, so one person's credit is only ever returned to them.
+  groupShares         Json?
+  callCodes           CallCode[]
   /// Per-supplier VAT: one invoice per shop for its goods, one from Liefero for
   /// the delivery (§14 UStG). Null on single-shop orders, where vatBreakdown and
   /// vatBySupplier on the quote carry it.
-  invoiceSplit     Json?
+  invoiceSplit        Json?
 
   /// max(item.minimumAge). Drives the courier's ID-check step.
-  requiredAge      Int?
-  ageVerifiedAt    DateTime?
-  ageVerifiedBy    String?
+  requiredAge   Int?
+  ageVerifiedAt DateTime?
+  ageVerifiedBy String?
 
   /// Free-text errand description for BUTLER orders.
-  butlerRequest    String?
+  butlerRequest String?
   /// Ceiling the courier may spend on a Butler purchase, gross cents.
-  butlerBudget     Int?
+  butlerBudget  Int?
 
-  etaMinutes       Int?
+  etaMinutes         Int?
   /// The exact features the ETA promise was computed from, frozen at placement.
   /// Training uses THESE, not features recomputed at delivery: at checkout there
   /// is no courier yet, and a model trained on information it never has at
   /// prediction time learns the wrong thing (train/serve skew).
-  etaFeatures      Json?
-  placedAt         DateTime?
-  acceptedAt       DateTime?
-  readyAt          DateTime?
-  pickedUpAt       DateTime?
-  deliveredAt      DateTime?
-  cancelledAt      DateTime?
+  etaFeatures        Json?
+  placedAt           DateTime?
+  acceptedAt         DateTime?
+  readyAt            DateTime?
+  pickedUpAt         DateTime?
+  deliveredAt        DateTime?
+  cancelledAt        DateTime?
   cancellationReason String?
   /// Amount actually charged on cancellation, per the tiered policy.
   cancellationCharge Int?
 
-  items          OrderItem[]
-  events         OrderEvent[]
-  payments       Payment[]
-  assignments    Assignment[]
-  review         Review?
-  conversation   Conversation?
+  items           OrderItem[]
+  events          OrderEvent[]
+  payments        Payment[]
+  assignments     Assignment[]
+  review          Review?
+  conversation    Conversation?
   promoRedemption PromoRedemption?
-  creditEntries  CreditEntry[]
-  cashbackAward  CashbackAward?
-  lateTips       LateTip[]
-  fulfilments    OrderFulfilment[]
-  supportCases   SupportCase[]
+  creditEntries   CreditEntry[]
+  cashbackAward   CashbackAward?
+  lateTips        LateTip[]
+  fulfilments     OrderFulfilment[]
+  supportCases    SupportCase[]
   /// Delivery instructions for this order (dropoff.ts), in display order.
-  dropoffOptions String[]      @default([])
-  dropoffNote    String?
+  dropoffOptions  String[]          @default([])
+  dropoffNote     String?
 
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([userId, status])
   @@index([merchantId, status])
@@ -654,38 +659,38 @@ model Order {
 }
 
 model OrderItem {
-  id            String            @id @default(cuid())
-  orderId       String
-  order         Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId     String?
-  product       Product?          @relation(fields: [productId], references: [id])
+  id                 String            @id @default(cuid())
+  orderId            String
+  order              Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId          String?
+  product            Product?          @relation(fields: [productId], references: [id])
   /// Denormalised: the catalog changes, the invoice must not.
-  nameSnapshot  String
+  nameSnapshot       String
   /// The seller of this line. On a multi-store order it decides whose invoice
   /// the item belongs on and whose payout it counts towards.
-  merchantId    String?
-  unitPrice     Int
-  quantity      Int
-  vatCategory   VatCategory
-  depositPerUnit Int              @default(0)
-  lineTotal     Int
-  note          String?
+  merchantId         String?
+  unitPrice          Int
+  quantity           Int
+  vatCategory        VatCategory
+  depositPerUnit     Int               @default(0)
+  lineTotal          Int
+  note               String?
   /// Grocery substitution flow.
-  substitutedForId String?
+  substitutedForId   String?
   substitutionStatus String?
-  options       OrderItemOption[]
+  options            OrderItemOption[]
 
   @@index([orderId])
 }
 
 model OrderItemOption {
-  id          String    @id @default(cuid())
-  orderItemId String
-  orderItem   OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
-  optionId    String?
-  option      Option?   @relation(fields: [optionId], references: [id])
+  id           String    @id @default(cuid())
+  orderItemId  String
+  orderItem    OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  optionId     String?
+  option       Option?   @relation(fields: [optionId], references: [id])
   nameSnapshot String
-  priceDelta  Int
+  priceDelta   Int
 
   @@index([orderItemId])
 }
@@ -695,7 +700,7 @@ model OrderEvent {
   orderId   String
   order     Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
   status    OrderStatus
-  actorType String      // CUSTOMER | MERCHANT | COURIER | SYSTEM
+  actorType String // CUSTOMER | MERCHANT | COURIER | SYSTEM
   actorId   String?
   metadata  Json?
   createdAt DateTime    @default(now())
@@ -725,15 +730,15 @@ enum MessageKind {
 /// after delivery — an open-ended thread between two strangers is a harassment
 /// vector, and neither party ever sees the other's phone number.
 model Conversation {
-  id          String    @id @default(cuid())
-  orderId     String    @unique
-  order       Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  messages    Message[]
+  id         String    @id @default(cuid())
+  orderId    String    @unique
+  order      Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  messages   Message[]
   /// Set when the order completes. After this, the thread is read-only.
-  closedAt    DateTime?
+  closedAt   DateTime?
   /// Hard deletion date. Chat is retained 90 days for dispute resolution.
-  purgeAfter  DateTime
-  createdAt   DateTime  @default(now())
+  purgeAfter DateTime
+  createdAt  DateTime  @default(now())
 
   @@index([purgeAfter])
 }
@@ -761,20 +766,20 @@ model Message {
 /// Uploaded media. EXIF is stripped on ingest: a doorstep photo carries GPS
 /// coordinates and a device identifier, neither of which we want or need.
 model MediaAsset {
-  id          String    @id @default(cuid())
+  id            String    @id @default(cuid())
   /// Storage key, not a public URL — access is always via a signed, expiring link.
-  storageKey  String    @unique
-  contentType String
-  byteSize    Int
-  width       Int?
-  height      Int?
-  uploadedBy  String?
-  uploaderType String?
+  storageKey    String    @unique
+  contentType   String
+  byteSize      Int
+  width         Int?
+  height        Int?
+  uploadedBy    String?
+  uploaderType  String?
   /// Media is purged with its conversation, or sooner.
-  purgeAfter  DateTime
-  messages    Message[]
+  purgeAfter    DateTime
+  messages      Message[]
   courierPhotos Courier[] @relation("CourierPhoto")
-  createdAt   DateTime  @default(now())
+  createdAt     DateTime  @default(now())
 
   @@index([purgeAfter])
 }
@@ -819,48 +824,48 @@ enum CourierStatus {
 }
 
 model Courier {
-  id             String         @id @default(cuid())
+  id           String  @id @default(cuid())
   /// Set by the courier through a one-time setup link after their application
   /// is approved. Null until then, and login is refused.
-  passwordHash   String?
-  firstName      String
-  lastName       String
-  email          String         @unique
-  phone          String         @unique
-  cityId         String
-  city           City           @relation(fields: [cityId], references: [id])
+  passwordHash String?
+  firstName    String
+  lastName     String
+  email        String  @unique
+  phone        String  @unique
+  cityId       String
+  city         City    @relation(fields: [cityId], references: [id])
 
-  employmentType EmploymentType @default(EMPLOYED_PART_TIME)
-  contractedHoursPerWeek Int    @default(20)
+  employmentType         EmploymentType @default(EMPLOYED_PART_TIME)
+  contractedHoursPerWeek Int            @default(20)
   /// Reference into payroll; no bank details are stored in this system.
-  payrollRef     String?
-  hourlyRateCents Int           @default(1450)
+  payrollRef             String?
+  hourlyRateCents        Int            @default(1450)
 
-  vehicle        VehicleType    @default(E_BIKE)
-  status         CourierStatus  @default(ONBOARDING)
+  vehicle VehicleType   @default(E_BIKE)
+  status  CourierStatus @default(ONBOARDING)
 
   /// Handover photo. Its purpose is identification at the door — the customer
   /// needs to know the person holding their food is the right person. It is a
   /// photograph of an identifiable employee, so it is consent-based, purpose-
   /// limited to that, and withdrawable.
-  photoMediaId   String?
-  photoMedia     MediaAsset?    @relation("CourierPhoto", fields: [photoMediaId], references: [id])
-  photoConsentAt DateTime?
+  photoMediaId        String?
+  photoMedia          MediaAsset? @relation("CourierPhoto", fields: [photoMediaId], references: [id])
+  photoConsentAt      DateTime?
   /// Set once the courier has completed the age-verification training module;
   /// required before they may be assigned age-restricted orders.
   ageCheckCertifiedAt DateTime?
 
-  ratingAvg      Float          @default(0)
-  ratingCount    Int            @default(0)
+  ratingAvg   Float @default(0)
+  ratingCount Int   @default(0)
 
-  orders         Order[]
-  reviews        Review[]
-  lateTips       LateTip[]
-  shifts         CourierShift[]
-  assignments    Assignment[]
-  locations      CourierLocation[]
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
+  orders      Order[]
+  reviews     Review[]
+  lateTips    LateTip[]
+  shifts      CourierShift[]
+  assignments Assignment[]
+  locations   CourierLocation[]
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
 
   @@index([cityId, status])
 }
@@ -868,17 +873,17 @@ model Courier {
 /// Actual worked time. Required by the ECJ CCOO ruling, §16(2) ArbZG and the
 /// German time-recording obligation — and it is the basis for the wage floor.
 model CourierShift {
-  id            String    @id @default(cuid())
-  courierId     String
-  courier       Courier   @relation(fields: [courierId], references: [id], onDelete: Cascade)
-  startedAt     DateTime
-  endedAt       DateTime?
-  breakSeconds  Int       @default(0)
-  dropsCompleted Int      @default(0)
+  id             String    @id @default(cuid())
+  courierId      String
+  courier        Courier   @relation(fields: [courierId], references: [id], onDelete: Cascade)
+  startedAt      DateTime
+  endedAt        DateTime?
+  breakSeconds   Int       @default(0)
+  dropsCompleted Int       @default(0)
   /// Earnings before any statutory top-up, gross cents.
-  earnedCents   Int       @default(0)
+  earnedCents    Int       @default(0)
   /// Top-up booked by enforceWageFloor() when drops did not reach the floor.
-  topUpCents    Int       @default(0)
+  topUpCents     Int       @default(0)
 
   @@index([courierId, startedAt])
 }
@@ -886,13 +891,13 @@ model CourierShift {
 /// Full-resolution GPS is retained only while a delivery is active, then
 /// downsampled and purged at 30 days (GDPR Art. 5(1)(c) + (e)).
 model CourierLocation {
-  id        String   @id @default(cuid())
-  courierId String
-  courier   Courier  @relation(fields: [courierId], references: [id], onDelete: Cascade)
-  latitude  Float
-  longitude Float
-  accuracy  Float?
-  heading   Float?
+  id         String   @id @default(cuid())
+  courierId  String
+  courier    Courier  @relation(fields: [courierId], references: [id], onDelete: Cascade)
+  latitude   Float
+  longitude  Float
+  accuracy   Float?
+  heading    Float?
   recordedAt DateTime @default(now())
 
   @@index([courierId, recordedAt])
@@ -907,27 +912,27 @@ enum AssignmentStatus {
 }
 
 model Assignment {
-  id         String           @id @default(cuid())
-  orderId    String
-  order      Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  courierId  String
-  courier    Courier          @relation(fields: [courierId], references: [id], onDelete: Cascade)
-  status     AssignmentStatus @default(OFFERED)
-  score      Float
+  id                 String           @id @default(cuid())
+  orderId            String
+  order              Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  courierId          String
+  courier            Courier          @relation(fields: [courierId], references: [id], onDelete: Cascade)
+  status             AssignmentStatus @default(OFFERED)
+  score              Float
   /// Why this courier was chosen. Makes the Platform Work Directive's
   /// algorithmic-transparency duty (Art. 6–11) answerable rather than aspirational.
-  reasonCodes String[]
+  reasonCodes        String[]
   /// The courier's full stop sequence if this offer is accepted. Each insertion
   /// produces a complete plan including the courier's existing stops, so the
   /// most recently accepted assignment's sequence IS the courier's current route.
-  plannedSequence Json?
+  plannedSequence    Json?
   estimatedPickupAt  DateTime?
   estimatedDropoffAt DateTime?
   /// True when this order joined a run that already had orders on it.
-  batched    Boolean          @default(false)
-  offeredAt  DateTime         @default(now())
-  respondedAt DateTime?
-  expiresAt  DateTime
+  batched            Boolean          @default(false)
+  offeredAt          DateTime         @default(now())
+  respondedAt        DateTime?
+  expiresAt          DateTime
 
   @@index([orderId])
   @@index([courierId, status])
@@ -949,38 +954,38 @@ enum PaymentMethodType {
 }
 
 model PaymentMethod {
-  id           String            @id @default(cuid())
-  userId       String
-  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type         PaymentMethodType
+  id          String            @id @default(cuid())
+  userId      String
+  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        PaymentMethodType
   /// PSP token. No PAN or IBAN is ever stored in this system.
-  providerRef  String?
+  providerRef String?
   /// PSP-supplied instrument fingerprint. Stable across accounts for the same
   /// card, which is what lets us count accounts sharing an instrument without
   /// ever holding the number itself.
-  fingerprint  String?
-  brand        String?
-  last4        String?
-  expiryMonth  Int?
-  expiryYear   Int?
+  fingerprint String?
+  brand       String?
+  last4       String?
+  expiryMonth Int?
+  expiryYear  Int?
   /// SEPA mandate reference; mandates need pre-notification and carry an
   /// 8-week no-questions chargeback window.
-  mandateRef   String?
-  isDefault    Boolean           @default(false)
-  payments     Payment[]
-  topUps       TopUp[]
+  mandateRef  String?
+  isDefault   Boolean           @default(false)
+  payments    Payment[]
+  topUps      TopUp[]
   /// Removed by the customer. Kept rather than deleted: past payments point at
   /// it, and the fingerprint keeps shared-card fraud checks honest. A removed
   /// method is never offered or charged again, and its PSP token is cleared.
-  removedAt    DateTime?
-  createdAt    DateTime          @default(now())
+  removedAt   DateTime?
+  createdAt   DateTime          @default(now())
 
   @@index([userId])
   @@index([fingerprint])
 }
 
 enum PaymentStatus {
-  REQUIRES_ACTION   // SCA / 3DS challenge pending
+  REQUIRES_ACTION // SCA / 3DS challenge pending
   AUTHORISED
   CAPTURED
   /// The hold was released without taking any money. Distinct from FAILED, which
@@ -993,22 +998,22 @@ enum PaymentStatus {
 }
 
 model Payment {
-  id              String         @id @default(cuid())
-  orderId         String
-  order           Order          @relation(fields: [orderId], references: [id])
-  methodId        String?
-  method          PaymentMethod? @relation(fields: [methodId], references: [id])
-  status          PaymentStatus  @default(REQUIRES_ACTION)
+  id               String         @id @default(cuid())
+  orderId          String
+  order            Order          @relation(fields: [orderId], references: [id])
+  methodId         String?
+  method           PaymentMethod? @relation(fields: [methodId], references: [id])
+  status           PaymentStatus  @default(REQUIRES_ACTION)
   /// Authorised at placement; captured at delivery.
   authorisedAmount Int
-  capturedAmount   Int           @default(0)
-  refundedAmount   Int           @default(0)
-  providerRef     String?
-  providerPayload Json?
-  authorisedAt    DateTime?
-  capturedAt      DateTime?
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  capturedAmount   Int            @default(0)
+  refundedAmount   Int            @default(0)
+  providerRef      String?
+  providerPayload  Json?
+  authorisedAt     DateTime?
+  capturedAt       DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
 
   @@index([orderId])
   @@index([status])
@@ -1039,18 +1044,18 @@ enum CreditReason {
 
 /// Append-only ledger for platform credit. Never mutate; always append.
 model CreditEntry {
-  id        String       @id @default(cuid())
+  id        String        @id @default(cuid())
   bucket    BalanceBucket @default(GRANTED)
   userId    String
-  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   orderId   String?
-  order     Order?       @relation(fields: [orderId], references: [id])
+  order     Order?        @relation(fields: [orderId], references: [id])
   /// Signed: positive grants credit, negative spends it.
   amount    Int
   reason    CreditReason
   note      String?
   expiresAt DateTime?
-  createdAt DateTime     @default(now())
+  createdAt DateTime      @default(now())
 
   @@index([userId, createdAt])
 }
@@ -1066,23 +1071,23 @@ enum PromoType {
 }
 
 model Promotion {
-  id             String    @id @default(cuid())
-  code           String    @unique
+  id             String            @id @default(cuid())
+  code           String            @unique
   type           PromoType
   /// Basis points for PERCENTAGE_OFF, gross cents for FIXED_OFF.
   value          Int
   /// Cap on the discount for percentage promos, gross cents.
   maxDiscount    Int?
-  minimumBasket  Int       @default(0)
+  minimumBasket  Int               @default(0)
   /// Null = platform-wide.
   merchantId     String?
-  firstOrderOnly Boolean   @default(false)
+  firstOrderOnly Boolean           @default(false)
   usageLimit     Int?
-  usageCount     Int       @default(0)
-  perUserLimit   Int       @default(1)
+  usageCount     Int               @default(0)
+  perUserLimit   Int               @default(1)
   startsAt       DateTime
   endsAt         DateTime
-  isActive       Boolean   @default(true)
+  isActive       Boolean           @default(true)
   redemptions    PromoRedemption[]
 
   @@index([isActive, startsAt, endsAt])
@@ -1105,19 +1110,19 @@ model PromoRedemption {
 /// A cashback boost. Merchant-funded boosts are the sustainable kind — a
 /// platform-funded rate is marketing spend and has to be budgeted as such.
 model CashbackCampaign {
-  id         String   @id @default(cuid())
+  id         String          @id @default(cuid())
   label      String
   /// Extra basis points on top of the customer's tier rate.
   bonusBps   Int
   /// Null = platform-wide.
   merchantId String?
-  merchant   Merchant? @relation(fields: [merchantId], references: [id])
-  fundedBy   String   @default("PLATFORM")
+  merchant   Merchant?       @relation(fields: [merchantId], references: [id])
+  fundedBy   String          @default("PLATFORM")
   startsAt   DateTime
   endsAt     DateTime
-  isActive   Boolean  @default(true)
+  isActive   Boolean         @default(true)
   awards     CashbackAward[]
-  createdAt  DateTime @default(now())
+  createdAt  DateTime        @default(now())
 
   @@index([isActive, startsAt, endsAt])
 }
@@ -1125,11 +1130,11 @@ model CashbackCampaign {
 /// Records what was granted for an order, so a refund can reverse exactly what
 /// was given rather than guessing from the current rate.
 model CashbackAward {
-  id           String   @id @default(cuid())
+  id           String            @id @default(cuid())
   userId       String
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  orderId      String   @unique
-  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orderId      String            @unique
+  order        Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
   campaignId   String?
   campaign     CashbackCampaign? @relation(fields: [campaignId], references: [id])
   /// Gross cents credited.
@@ -1139,11 +1144,11 @@ model CashbackAward {
   effectiveBps Int
   /// The part of `amount` attributable to the Liefero Plus boost, for the
   /// subscriber's savings report.
-  boostAmount  Int      @default(0)
+  boostAmount  Int               @default(0)
   /// Reversed on refund. Signed positive; net award is amount - clawedBack.
-  clawedBack   Int      @default(0)
+  clawedBack   Int               @default(0)
   expiresAt    DateTime
-  createdAt    DateTime @default(now())
+  createdAt    DateTime          @default(now())
 
   @@index([userId, createdAt])
 }
@@ -1159,22 +1164,22 @@ enum TopUpStatus {
 /// order — it is a prepaid purchase of balance, and its VAT treatment differs:
 /// the balance is a multi-purpose voucher, so VAT falls on redemption.
 model TopUp {
-  id           String      @id @default(cuid())
-  userId       String
-  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  methodId     String?
-  method       PaymentMethod? @relation(fields: [methodId], references: [id])
-  status       TopUpStatus @default(REQUIRES_ACTION)
+  id             String         @id @default(cuid())
+  userId         String
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  methodId       String?
+  method         PaymentMethod? @relation(fields: [methodId], references: [id])
+  status         TopUpStatus    @default(REQUIRES_ACTION)
   /// What the customer was charged.
-  amount       Int
+  amount         Int
   /// Bonus granted on top. Lands in the GRANTED bucket, never refundable.
-  bonusAmount  Int         @default(0)
-  bonusBps     Int         @default(0)
-  providerRef  String?
+  bonusAmount    Int            @default(0)
+  bonusBps       Int            @default(0)
+  providerRef    String?
   /// Set when unused purchased balance is paid back.
-  refundedAmount Int       @default(0)
-  completedAt  DateTime?
-  createdAt    DateTime    @default(now())
+  refundedAmount Int            @default(0)
+  completedAt    DateTime?
+  createdAt      DateTime       @default(now())
 
   @@index([userId, createdAt])
   @@index([status])
@@ -1201,14 +1206,14 @@ model LateTip {
 }
 
 model LoyaltyAccount {
-  id           String              @id @default(cuid())
-  userId       String              @unique
-  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  pointsBalance Int                @default(0)
-  lifetimePoints Int               @default(0)
-  tier         String              @default("BRONZE")
-  transactions LoyaltyTransaction[]
-  updatedAt    DateTime            @updatedAt
+  id             String               @id @default(cuid())
+  userId         String               @unique
+  user           User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pointsBalance  Int                  @default(0)
+  lifetimePoints Int                  @default(0)
+  tier           String               @default("BRONZE")
+  transactions   LoyaltyTransaction[]
+  updatedAt      DateTime             @updatedAt
 }
 
 model LoyaltyTransaction {
@@ -1228,16 +1233,16 @@ model LoyaltyTransaction {
 /// Merchant-scoped "buy N, get one" card — a second loyalty mechanic that runs
 /// alongside platform points.
 model PunchCard {
-  id           String   @id @default(cuid())
-  userId       String
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  merchantId   String
-  merchant     Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
-  punches      Int      @default(0)
-  punchesNeeded Int     @default(9)
-  redeemedAt   DateTime?
-  expiresAt    DateTime?
-  createdAt    DateTime @default(now())
+  id            String    @id @default(cuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  merchantId    String
+  merchant      Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  punches       Int       @default(0)
+  punchesNeeded Int       @default(9)
+  redeemedAt    DateTime?
+  expiresAt     DateTime?
+  createdAt     DateTime  @default(now())
 
   @@unique([userId, merchantId])
 }
@@ -1247,33 +1252,33 @@ model PunchCard {
 // ============================================================================
 
 model Review {
-  id           String   @id @default(cuid())
-  orderId      String   @unique
-  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  userId       String
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  merchantId   String?
-  merchant     Merchant? @relation(fields: [merchantId], references: [id])
+  id         String    @id @default(cuid())
+  orderId    String    @unique
+  order      Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  merchantId String?
+  merchant   Merchant? @relation(fields: [merchantId], references: [id])
   /// 1–5, matching the rating prompt shown after delivery.
-  rating       Int
-  comment      String?
+  rating     Int
+  comment    String?
 
-  courierId       String?
-  courier         Courier?     @relation(fields: [courierId], references: [id])
-  courierRating   Int?
+  courierId      String?
+  courier        Courier?     @relation(fields: [courierId], references: [id])
+  courierRating  Int?
   /// Kept separate from `comment`: one is about the food, the other is about a
   /// named person, and they have different audiences and retention.
-  courierComment  String?
-  compliments     Compliment[]
+  courierComment String?
+  compliments    Compliment[]
   /// Set when a courier contests feedback. Contested reviews are excluded from
   /// the aggregate until a human resolves them (Platform Work Directive Art. 11).
-  contestedAt     DateTime?
-  contestReason   String?
-  moderatedAt     DateTime?
+  contestedAt    DateTime?
+  contestReason  String?
+  moderatedAt    DateTime?
   /// True once a human has upheld the review after a contest or a report.
-  upheld          Boolean      @default(false)
+  upheld         Boolean      @default(false)
 
-  createdAt    DateTime @default(now())
+  createdAt DateTime @default(now())
 
   @@index([merchantId, rating])
   @@index([courierId, createdAt])
@@ -1306,9 +1311,9 @@ model ConsentRecord {
 }
 
 enum DataRequestType {
-  ACCESS      // Art. 15
+  ACCESS // Art. 15
   PORTABILITY // Art. 20
-  ERASURE     // Art. 17
+  ERASURE // Art. 17
 }
 
 enum DataRequestStatus {
@@ -1319,19 +1324,19 @@ enum DataRequestStatus {
 }
 
 model DataRequest {
-  id          String            @id @default(cuid())
-  userId      String
-  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type        DataRequestType
-  status      DataRequestStatus @default(PENDING)
+  id           String            @id @default(cuid())
+  userId       String
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type         DataRequestType
+  status       DataRequestStatus @default(PENDING)
   /// Signed, expiring URL to the export bundle.
-  exportUrl   String?
+  exportUrl    String?
   /// What was retained despite an erasure request, and the legal basis — §147 AO
   /// requires 10-year invoice retention, which overrides Art. 17. Erasure must
   /// never silently half-succeed.
   retainedNote String?
-  completedAt DateTime?
-  createdAt   DateTime          @default(now())
+  completedAt  DateTime?
+  createdAt    DateTime          @default(now())
 
   @@index([userId, status])
 }
@@ -1350,12 +1355,12 @@ model DataRequest {
 /// characteristics. It is personal data under GDPR, so it is retained on a clock
 /// and never combined with advertising identifiers.
 model KnownDevice {
-  id            String   @id @default(cuid())
-  fingerprint   String   @unique
+  id            String          @id @default(cuid())
+  fingerprint   String          @unique
   platform      String?
   appVersion    String?
-  firstSeenAt   DateTime @default(now())
-  lastSeenAt    DateTime @default(now())
+  firstSeenAt   DateTime        @default(now())
+  lastSeenAt    DateTime        @default(now())
   /// Set when a device is implicated in confirmed abuse. Never set automatically.
   blockedAt     DateTime?
   blockedReason String?
@@ -1368,14 +1373,14 @@ model KnownDevice {
 /// engine counts over — several accounts on one device is the cheapest
 /// multi-accounting signal there is.
 model DeviceAccount {
-  id         String   @id @default(cuid())
-  deviceId   String
-  device     KnownDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
-  userId     String
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  firstSeenAt DateTime @default(now())
-  lastSeenAt  DateTime @default(now())
-  orderCount  Int      @default(0)
+  id          String      @id @default(cuid())
+  deviceId    String
+  device      KnownDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  firstSeenAt DateTime    @default(now())
+  lastSeenAt  DateTime    @default(now())
+  orderCount  Int         @default(0)
 
   @@unique([deviceId, userId])
   @@index([userId])
@@ -1425,17 +1430,17 @@ enum ReviewStatus {
 /// subject can ask for that. A queue nobody works is the same as no queue, so
 /// the SLA is tracked.
 model ReviewCase {
-  id            String       @id @default(cuid())
-  assessmentId  String       @unique
-  assessment    RiskAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
-  status        ReviewStatus @default(OPEN)
+  id                 String         @id @default(cuid())
+  assessmentId       String         @unique
+  assessment         RiskAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  status             ReviewStatus   @default(OPEN)
   /// Set when the subject explicitly asks for human review under Art. 22.
   subjectRequestedAt DateTime?
-  assignedTo    String?
-  decidedBy     String?
-  decidedAt     DateTime?
-  decisionNote  String?
-  createdAt     DateTime     @default(now())
+  assignedTo         String?
+  decidedBy          String?
+  decidedAt          DateTime?
+  decisionNote       String?
+  createdAt          DateTime       @default(now())
 
   @@index([status, createdAt])
 }
@@ -1443,23 +1448,23 @@ model ReviewCase {
 /// Referrals, held rather than paid where identity is shared between the two
 /// accounts. Referral programmes are farmed by default.
 model Referral {
-  id          String   @id @default(cuid())
-  referrerId  String
-  referrer    User     @relation("ReferralsMade", fields: [referrerId], references: [id], onDelete: Cascade)
-  refereeId   String   @unique
-  referee     User     @relation("ReferralReceived", fields: [refereeId], references: [id], onDelete: Cascade)
-  code        String
-  status      String   @default("PENDING")
-  rejectReason String?
+  id                String    @id @default(cuid())
+  referrerId        String
+  referrer          User      @relation("ReferralsMade", fields: [referrerId], references: [id], onDelete: Cascade)
+  refereeId         String    @unique
+  referee           User      @relation("ReferralReceived", fields: [refereeId], references: [id], onDelete: Cascade)
+  code              String
+  status            String    @default("PENDING")
+  rejectReason      String?
   /// Credit granted to each side, gross cents.
-  referrerReward Int   @default(0)
-  refereeReward  Int   @default(0)
+  referrerReward    Int       @default(0)
+  refereeReward     Int       @default(0)
   /// The referee's first order, which unlocks both rewards.
   qualifyingOrderId String?
   refereeRewardedAt DateTime?
   /// When the referrer was paid, after the hold period.
-  paidAt      DateTime?
-  createdAt   DateTime @default(now())
+  paidAt            DateTime?
+  createdAt         DateTime  @default(now())
 
   @@index([referrerId, createdAt])
   @@index([status])
@@ -1482,30 +1487,30 @@ enum SubscriptionStatus {
 /// Liefero Plus. One live subscription per customer, enforced in code rather
 /// than by a unique index, so a customer can resubscribe after one ends.
 model Subscription {
-  id               String             @id @default(cuid())
-  userId           String
-  user             User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  planCode         String
-  status           SubscriptionStatus @default(TRIALING)
-  startedAt        DateTime
+  id                        String                @id @default(cuid())
+  userId                    String
+  user                      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planCode                  String
+  status                    SubscriptionStatus    @default(TRIALING)
+  startedAt                 DateTime
   /// The trial this subscription was actually given — the plan's on a first
   /// subscription, zero on any later one, so cancel-and-resubscribe cannot farm
   /// free months. Billing reads this, never the plan's current trial length.
-  trialDays        Int                @default(0)
-  methodId         String?
+  trialDays                 Int                   @default(0)
+  methodId                  String?
   /// §356(4) / §357a(2) BGB: an express, recorded request to start before the
   /// withdrawal period ends. Without it a withdrawal refunds in full.
-  consentedToImmediateStart Boolean   @default(false)
-  consentRecordedAt DateTime?
+  consentedToImmediateStart Boolean               @default(false)
+  consentRecordedAt         DateTime?
   /// §312k BGB: when the cancellation arrived and when it takes effect, both
   /// stated in the confirmation the customer receives.
-  cancelReceivedAt  DateTime?
-  cancelEffectiveAt DateTime?
-  cancelReason      String?
-  withdrawnAt       DateTime?
-  invoices          SubscriptionInvoice[]
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
+  cancelReceivedAt          DateTime?
+  cancelEffectiveAt         DateTime?
+  cancelReason              String?
+  withdrawnAt               DateTime?
+  invoices                  SubscriptionInvoice[]
+  createdAt                 DateTime              @default(now())
+  updatedAt                 DateTime              @updatedAt
 
   @@index([userId, status])
   @@index([status, cancelEffectiveAt])
@@ -1543,41 +1548,44 @@ enum GroupOrderStatus {
 /// never each other: participants paying the host would be moving money between
 /// users, a payment service under the ZAG.
 model GroupOrder {
-  id            String           @id @default(cuid())
+  id            String             @id @default(cuid())
   hostId        String
-  host          User             @relation("GroupOrdersHosted", fields: [hostId], references: [id], onDelete: Cascade)
+  host          User               @relation("GroupOrdersHosted", fields: [hostId], references: [id], onDelete: Cascade)
   merchantId    String
-  merchant      Merchant         @relation(fields: [merchantId], references: [id])
+  merchant      Merchant           @relation(fields: [merchantId], references: [id])
   addressId     String
   /// Short code shared out of band so others can join.
-  joinCode      String           @unique
-  status        GroupOrderStatus @default(OPEN)
+  joinCode      String             @unique
+  status        GroupOrderStatus   @default(OPEN)
   /// DROP_ITEMS | HOST_COVERS, chosen by the host when locking.
-  unpaidPolicy  String           @default("DROP_ITEMS")
+  unpaidPolicy  String             @default("DROP_ITEMS")
   lockedAt      DateTime?
-  placedOrderId String?          @unique
+  placedOrderId String?            @unique
   expiresAt     DateTime
   participants  GroupParticipant[]
-  createdAt     DateTime         @default(now())
+  createdAt     DateTime           @default(now())
 
   @@index([hostId, status])
 }
 
 model GroupParticipant {
-  id           String     @id @default(cuid())
-  groupOrderId String
-  groupOrder   GroupOrder @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
-  userId       String
-  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id             String      @id @default(cuid())
+  groupOrderId   String
+  groupOrder     GroupOrder  @relation(fields: [groupOrderId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User        @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// JOINED | CONFIRMED | LEFT
-  status       String     @default("JOINED")
+  status         String      @default("JOINED")
   /// Their share, computed when the host locks the basket.
-  amountDue    Int?
+  amountDue      Int?
   /// Their own authorisation against the order. Never a transfer to the host.
-  paymentRef   String?
-  confirmedAt  DateTime?
-  items        GroupItem[]
-  createdAt    DateTime   @default(now())
+  paymentRef     String?
+  /// Wallet credit they chose to put toward their share when confirming. Only
+  /// reserved here; it is spent from their own wallet when the order is placed.
+  creditReserved Int         @default(0)
+  confirmedAt    DateTime?
+  items          GroupItem[]
+  createdAt      DateTime    @default(now())
 
   @@unique([groupOrderId, userId])
 }
@@ -1682,7 +1690,7 @@ model ModelState {
 /// enough to recover mean and variance, so raw observations never need storing.
 model PrepStat {
   id        String   @id @default(cuid())
-  scopeType String   // MERCHANT | VERTICAL
+  scopeType String // MERCHANT | VERTICAL
   scopeId   String
   bucket    String
   n         Int      @default(0)
@@ -1695,15 +1703,15 @@ model PrepStat {
 
 /// Hourly demand forecast per zone, refreshed nightly.
 model DemandForecast {
-  id                 String   @id @default(cuid())
-  zoneId             String
-  hourStart          DateTime
-  mean               Float
-  lower80            Float
-  upper80            Float
+  id                  String   @id @default(cuid())
+  zoneId              String
+  hourStart           DateTime
+  mean                Float
+  lower80             Float
+  upper80             Float
   recommendedCouriers Int
-  method             String
-  generatedAt        DateTime @default(now())
+  method              String
+  generatedAt         DateTime @default(now())
 
   @@unique([zoneId, hourStart])
   @@index([hourStart])
@@ -1729,7 +1737,7 @@ enum OutboxStatus {
 /// delivers them, which is what makes side effects retryable instead of
 /// fire-and-forget.
 model DomainEvent {
-  id            String       @id @default(cuid())
+  id            String  @id @default(cuid())
   name          String
   aggregate     String
   aggregateId   String
@@ -1746,8 +1754,8 @@ model DomainEvent {
   lastError     String?
   deliveredAt   DateTime?
 
-  occurredAt    DateTime     @default(now())
-  handlerRuns   EventHandlerRun[]
+  occurredAt  DateTime          @default(now())
+  handlerRuns EventHandlerRun[]
 
   @@unique([aggregate, aggregateId, sequence])
   @@index([status, nextAttemptAt])
@@ -1761,14 +1769,14 @@ model DomainEvent {
 /// twice. This table is how a handler recognises a replay and does nothing the
 /// second time.
 model EventHandlerRun {
-  id        String      @id @default(cuid())
-  eventId   String
-  event     DomainEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  handler   String
-  succeeded Boolean     @default(true)
-  error     String?
+  id         String      @id @default(cuid())
+  eventId    String
+  event      DomainEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  handler    String
+  succeeded  Boolean     @default(true)
+  error      String?
   durationMs Int?
-  createdAt DateTime    @default(now())
+  createdAt  DateTime    @default(now())
 
   @@unique([eventId, handler])
   @@index([handler, createdAt])
@@ -1779,7 +1787,7 @@ model EventHandlerRun {
 /// A customer on a flaky mobile connection retries checkout. Without this they
 /// get two orders and two charges. The stored response is replayed instead.
 model IdempotencyKey {
-  id           String   @id @default(cuid())
+  id           String    @id @default(cuid())
   /// Client-supplied key, scoped to the actor so keys cannot collide or be guessed.
   key          String
   scope        String
@@ -1793,7 +1801,7 @@ model IdempotencyKey {
   lockedAt     DateTime?
   completedAt  DateTime?
   expiresAt    DateTime
-  createdAt    DateTime @default(now())
+  createdAt    DateTime  @default(now())
 
   @@unique([scope, key])
   @@index([expiresAt])
@@ -1904,31 +1912,31 @@ enum ApplicationStatus {
 /// payout account are verified by ops before the store goes live, not uploaded
 /// through a public form.
 model MerchantApplication {
-  id             String            @id @default(cuid())
-  businessName   String
-  legalForm      String
-  registrationNo String?
-  vatId          String?
-  street         String
-  houseNumber    String
-  postalCode     String
-  city           String
-  latitude       Float?
-  longitude      Float?
-  storeType      MerchantType
-  website        String?
-  menuUrl        String?
-  contactName    String
-  contactEmail   String
-  contactPhone   String
+  id              String            @id @default(cuid())
+  businessName    String
+  legalForm       String
+  registrationNo  String?
+  vatId           String?
+  street          String
+  houseNumber     String
+  postalCode      String
+  city            String
+  latitude        Float?
+  longitude       Float?
+  storeType       MerchantType
+  website         String?
+  menuUrl         String?
+  contactName     String
+  contactEmail    String
+  contactPhone    String
   /// DSA Art. 30(1)(e): the trader's commitment to offer only compliant products.
   selfCertifiedAt DateTime
-  status         ApplicationStatus @default(SUBMITTED)
-  reviewNote     String?
-  reviewedBy     String?
-  reviewedAt     DateTime?
-  merchantId     String?           @unique
-  createdAt      DateTime          @default(now())
+  status          ApplicationStatus @default(SUBMITTED)
+  reviewNote      String?
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  merchantId      String?           @unique
+  createdAt       DateTime          @default(now())
 
   @@index([status, createdAt])
 }
@@ -1937,23 +1945,23 @@ model MerchantApplication {
 /// §8), so this is a job application under §26 BDSG: only what is needed to
 /// decide on hiring. Right-to-work documents are checked at contract signing.
 model CourierApplication {
-  id            String            @id @default(cuid())
-  firstName     String
-  lastName      String
-  email         String
-  phone         String
-  cityId        String
-  vehicle       VehicleType
-  dateOfBirth   DateTime
-  hoursPerWeek  Int
+  id           String            @id @default(cuid())
+  firstName    String
+  lastName     String
+  email        String
+  phone        String
+  cityId       String
+  vehicle      VehicleType
+  dateOfBirth  DateTime
+  hoursPerWeek Int
   /// Self-declared; verified with documents before the contract is signed.
-  rightToWork   Boolean
-  status        ApplicationStatus @default(SUBMITTED)
-  reviewNote    String?
-  reviewedBy    String?
-  reviewedAt    DateTime?
-  courierId     String?           @unique
-  createdAt     DateTime          @default(now())
+  rightToWork  Boolean
+  status       ApplicationStatus @default(SUBMITTED)
+  reviewNote   String?
+  reviewedBy   String?
+  reviewedAt   DateTime?
+  courierId    String?           @unique
+  createdAt    DateTime          @default(now())
 
   @@index([status, createdAt])
   @@index([email])
@@ -2025,4 +2033,22 @@ model PushToken {
   createdAt   DateTime  @default(now())
 
   @@index([subjectType, subjectId])
+}
+
+/// A one-time code for a masked call between an order's customer and its
+/// courier. Holds no phone numbers: the numbers are looked up when the call is
+/// connected and never stored. Deleted by the retention sweep after a day.
+model CallCode {
+  id        String    @id @default(cuid())
+  orderId   String
+  order     Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  /// Who is calling: CUSTOMER (to the courier) or COURIER (to the customer).
+  caller    String
+  code      String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([orderId, caller])
+  @@index([createdAt])
 }

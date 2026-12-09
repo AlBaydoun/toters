@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { View, Text, ScrollView, Pressable, StyleSheet, ActivityIndicator, Alert, Share, TextInput } from "react-native";
+import { View, Text, ScrollView, Pressable, StyleSheet, ActivityIndicator, Alert, Share, TextInput, Switch } from "react-native";
 import { formatEur } from "@liefero/shared";
 import { theme } from "../lib/theme";
 import { api, ApiError, type GroupOrder } from "../lib/api";
@@ -7,7 +7,8 @@ import type { ScreenProps } from "../lib/navigation";
 
 /**
  * A shared basket. Everyone adds their own items and pays their own share on
- * their own card; nobody pays the host. The screen says so in plain words,
+ * their own card, with their own wallet credit if they like; nobody pays the
+ * host, and nobody's credit pays for anyone else. The screen says so in plain words,
  * because "who pays what" is the question every group order starts with.
  *
  * Opened with a group id (host, or after joining) or with nothing, which shows
@@ -19,6 +20,12 @@ export function GroupOrderScreen({ route, navigation }: ScreenProps<"GroupOrder"
   const [group, setGroup] = useState<GroupOrder | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [credit, setCredit] = useState(0);
+  const [useCredit, setUseCredit] = useState(false);
+
+  useEffect(() => {
+    void api.wallet().then((w) => setCredit(w.balance)).catch(() => undefined);
+  }, []);
 
   const load = useCallback(async () => {
     if (groupId) setGroup(await api.group(groupId));
@@ -101,6 +108,9 @@ export function GroupOrderScreen({ route, navigation }: ScreenProps<"GroupOrder"
           </View>
           <Text style={styles.muted}>{p.items.reduce((s, i) => s + i.quantity, 0)} Artikel</Text>
           {p.amountDue != null && <Text style={styles.body}>Anteil: {formatEur(p.amountDue)}</Text>}
+          {p.creditReserved != null && p.creditReserved > 0 && (
+            <Text style={styles.muted}>davon mit Guthaben: {formatEur(p.creditReserved)}</Text>
+          )}
         </View>
       ))}
 
@@ -130,13 +140,25 @@ export function GroupOrderScreen({ route, navigation }: ScreenProps<"GroupOrder"
         </Pressable>
       )}
 
+      {credit > 0 && group.status === "LOCKED" && me && (group.isHost || me.status !== "CONFIRMED") && (
+        <View style={[styles.card, styles.row]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.body}>Mein Guthaben verwenden</Text>
+            <Text style={styles.muted}>
+              {formatEur(credit)} verfügbar. Es zählt nur für deinen eigenen Anteil; den Rest zahlt deine Karte.
+            </Text>
+          </View>
+          <Switch value={useCredit} onValueChange={setUseCredit} />
+        </View>
+      )}
+
       {!group.isHost && group.status === "LOCKED" && me && me.status !== "CONFIRMED" && (
         <Pressable
           style={styles.primary}
           disabled={busy}
           onPress={() =>
             run(async () => {
-              const result = await api.confirmGroupShare(group.id, me.status === "REQUIRES_ACTION");
+              const result = await api.confirmGroupShare(group.id, me.status === "REQUIRES_ACTION", useCredit);
               if (result.requiresAction) Alert.alert("Bestätigung nötig", "Bitte bestätige die Zahlung bei deiner Bank.");
             })
           }
@@ -157,7 +179,7 @@ export function GroupOrderScreen({ route, navigation }: ScreenProps<"GroupOrder"
             disabled={busy}
             onPress={() =>
               run(async () => {
-                const placed = await api.placeGroup(group.id);
+                const placed = await api.placeGroup(group.id, useCredit);
                 navigation.replace("Tracking", { orderId: placed.orderId });
               })
             }

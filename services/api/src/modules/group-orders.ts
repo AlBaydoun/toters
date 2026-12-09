@@ -9,6 +9,9 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { placeOrder, priceCart, type Basket, type CheckoutInput } from "./checkout.js";
 import { gate } from "./risk.js";
+import { spendWallet } from "./wallet.js";
+import { InsufficientCreditError } from "../lib/ledger.js";
+import { releaseOrderFunds } from "../lib/settlement.js";
 import {
   groupOrder as group,
   referral as ref,
@@ -35,9 +38,14 @@ const JOIN_ORDER = [{ createdAt: "asc" as const }, { id: "asc" as const }];
  * authorises their own share and the order goes to the kitchen).
  *
  * Shares are always priced through checkout's own pricing and then split, so
- * they sum to the order to the cent. Wallet credit is not used on group orders
- * yet: an unwind would have to return each guest's credit to each guest, and
- * card-only keeps that correct by construction.
+ * they sum to the order to the cent.
+ *
+ * Anyone may put their own wallet credit toward their own share. A guest's is
+ * reserved when they confirm (their card hold covers only the rest) and spent
+ * from their own wallet when the host places the order; the host's is spent
+ * then too. Who paid what is frozen on the order (`groupShares`), and every
+ * later step (cancellation, delivery, substitution, refund) settles person by
+ * person, so credit only ever goes back to whoever spent it.
  */
 
 /** How long a group stays open before it is abandoned. */
@@ -185,7 +193,7 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
       prisma.groupOrder.update({ where: { id }, data: { status: "OPEN", lockedAt: null } }),
       prisma.groupParticipant.updateMany({
         where: { groupOrderId: id, status: { in: ["CONFIRMED", "REQUIRES_ACTION"] } },
-        data: { status: "JOINED", paymentRef: null, confirmedAt: null, amountDue: null },
+        data: { status: "JOINED", paymentRef: null, confirmedAt: null, amountDue: null, creditReserved: 0 },
       }),
     ]);
     return view(id, request.userId!);
@@ -194,8 +202,13 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
   /** Guest: authorise my own share on my own card. */
   app.post("/group-orders/:id/confirm", customer, async (request) => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
-    const { methodId, actionCompleted } = z
-      .object({ methodId: z.string().optional(), actionCompleted: z.boolean().default(false) })
+    const { methodId, actionCompleted, useCredit } = z
+      .object({
+        methodId: z.string().optional(),
+        actionCompleted: z.boolean().default(false),
+        /** Put my own wallet credit toward my share; my card covers the rest. */
+        useCredit: z.boolean().default(false),
+      })
       .parse(request.body ?? {});
     const userId = request.userId!;
     const { groupRow, me } = await membership(id, userId);
@@ -229,24 +242,36 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
       );
     }
 
+    const creditReserved = useCredit ? Math.min(await spendableCredit(userId), me.amountDue) : 0;
+    const cardPart = me.amountDue - creditReserved;
+    if (cardPart === 0) {
+      // Covered by credit alone: nothing to hold on a card.
+      await prisma.groupParticipant.update({
+        where: { id: me.id },
+        data: { creditReserved, paymentRef: null, status: "CONFIRMED", confirmedAt: new Date() },
+      });
+      return view(id, userId);
+    }
+
     const method = methodId
       ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId } })
       : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId, isDefault: true } });
     if (!method || !method.providerRef || method.type === "CASH_ON_DELIVERY" || method.type === "CREDIT") {
-      throw badRequest("CARD_REQUIRED", "Group shares are paid by card, SEPA or PayPal.");
+      throw badRequest("CARD_REQUIRED", "Group shares are paid by card, SEPA or PayPal, plus credit if you like.");
     }
 
     const auth = await psp.authorise({
       orderId: `group_${groupRow.id}`,
-      amount: me.amountDue,
+      amount: cardPart,
       rail: method.type as PspRail,
       methodRef: method.providerRef,
       customerRef: userId,
-      idempotencyKey: `group_${me.id}_${me.amountDue}`,
+      idempotencyKey: `group_${me.id}_${me.amountDue}_${creditReserved}`,
     });
     await prisma.groupParticipant.update({
       where: { id: me.id },
       data: {
+        creditReserved,
         paymentRef: `${method.id}:${auth.providerRef}`,
         status: auth.requiresAction ? "REQUIRES_ACTION" : "CONFIRMED",
         confirmedAt: auth.requiresAction ? null : new Date(),
@@ -263,13 +288,18 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
    */
   app.post("/group-orders/:id/place", customer, async (request, reply) => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
-    const { methodId } = z.object({ methodId: z.string().optional() }).parse(request.body ?? {});
+    const { methodId, useCredit } = z
+      .object({ methodId: z.string().optional(), useCredit: z.boolean().default(false) })
+      .parse(request.body ?? {});
     const hostId = request.userId!;
     const groupRow = await hostGroup(id, hostId);
     if (groupRow.status !== "LOCKED") throw conflict("GROUP_NOT_LOCKED", "Lock the basket first.");
 
+    // Confirmed with a card hold, or with credit covering the whole share.
     const confirmed = new Set(
-      groupRow.participants.filter((p) => p.status === "CONFIRMED" && p.paymentRef).map((p) => p.id),
+      groupRow.participants
+        .filter((p) => p.status === "CONFIRMED" && (p.paymentRef || p.creditReserved >= (p.amountDue ?? 0)))
+        .map((p) => p.id),
     );
     const priced = await priceShares(groupRow, { confirmed, policy: groupRow.unpaidPolicy as group.UnpaidPolicy });
 
@@ -284,11 +314,40 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
     }
     await assertOldEnough(hostId, host.id);
 
+    // Each person's credit: what a guest reserved when confirming (never more
+    // than their share, which can only have shrunk), and the host's now. A
+    // guest who has since spent it elsewhere confirms again; their card hold
+    // was sized for credit they no longer have.
+    const credits = new Map<string, number>();
+    const short: string[] = [];
+    for (const share of priced.shares) {
+      const participant = groupRow.participants.find((p) => p.id === share.participantId)!;
+      const isHost = participant.id === host.id;
+      const wanted = isHost ? (useCredit ? share.amountDue : 0) : Math.min(participant.creditReserved, share.amountDue);
+      if (wanted <= 0) continue;
+      const balance = await spendableCredit(participant.userId);
+      if (isHost) credits.set(participant.id, Math.min(balance, wanted));
+      else if (balance < wanted) short.push(participant.id);
+      else credits.set(participant.id, wanted);
+    }
+    if (short.length > 0) {
+      await releaseGuestHolds(groupRow.participants.filter((p) => short.includes(p.id)));
+      await prisma.groupParticipant.updateMany({
+        where: { id: { in: short } },
+        data: { status: "JOINED", paymentRef: null, confirmedAt: null, creditReserved: 0 },
+      });
+      throw badRequest("CREDIT_CHANGED", "Some guests no longer have the credit they set aside; they need to confirm again.", {
+        participantIds: short,
+      });
+    }
+    const cardPartOf = (participantId: string, share: number) => share - (credits.get(participantId) ?? 0);
+
     const hostMethod = methodId
       ? await prisma.paymentMethod.findFirst({ where: { removedAt: null, id: methodId, userId: hostId } })
       : await prisma.paymentMethod.findFirst({ where: { removedAt: null, userId: hostId, isDefault: true } });
     const hostShare = priced.shares.find((s) => s.participantId === host.id)?.amountDue ?? 0;
-    if (hostShare > 0 && (!hostMethod?.providerRef || hostMethod.type === "CASH_ON_DELIVERY")) {
+    const hostCard = cardPartOf(host.id, hostShare);
+    if (hostCard > 0 && (!hostMethod?.providerRef || hostMethod.type === "CASH_ON_DELIVERY")) {
       throw badRequest("CARD_REQUIRED", "Add a card to pay your share.");
     }
 
@@ -305,18 +364,39 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
         throw new AppError(409, "PRICE_CHANGED", "Prices changed while placing. Please lock the basket again.");
       }
 
-      // The host's own share, authorised now — the host is here to do SCA.
-      const hostAuth = hostShare > 0
+      // Freeze who owes what and spend everyone's credit from their own
+      // wallet, before any card is touched: if this fails, nothing was held.
+      const groupShares = priced.shares
+        .filter((s) => s.amountDue > 0)
+        .map((s) => ({
+          participantId: s.participantId,
+          userId: groupRow.participants.find((p) => p.id === s.participantId)!.userId,
+          share: s.amountDue,
+          credit: credits.get(s.participantId) ?? 0,
+        }));
+      const creditTotal = groupShares.reduce((sum, g) => sum + g.credit, 0);
+      await prisma.$transaction(async (tx) => {
+        for (const g of groupShares) {
+          if (g.credit > 0) await spendWallet(tx, g.userId, g.credit, order.id);
+        }
+        await tx.order.update({
+          where: { id: order.id },
+          data: { groupOrderId: id, groupShares, creditApplied: creditTotal, grandTotal: order.grandTotal - creditTotal },
+        });
+      });
+
+      // The host's own card part, authorised now — the host is here to do SCA.
+      const hostAuth = hostCard > 0
         ? await psp.authorise({
-            orderId: order.id, amount: hostShare, rail: hostMethod!.type as PspRail,
+            orderId: order.id, amount: hostCard, rail: hostMethod!.type as PspRail,
             methodRef: hostMethod!.providerRef, customerRef: hostId, idempotencyKey: `auth_${order.id}_host`,
           })
         : null;
 
       await prisma.$transaction(async (tx) => {
-        await tx.order.update({ where: { id: order.id }, data: { groupOrderId: id } });
         for (const share of priced.shares) {
-          if (share.amountDue <= 0) continue;
+          const card = cardPartOf(share.participantId, share.amountDue);
+          if (card <= 0) continue;
           const participant = groupRow.participants.find((p) => p.id === share.participantId)!;
           const isHost = participant.id === host.id;
           const [guestMethodId, guestRef] = (participant.paymentRef ?? ":").split(":");
@@ -330,9 +410,9 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
               orderId: order.id,
               methodId: isHost ? hostMethod!.id : guestMethodId || null,
               status: isHost && hostAuth?.requiresAction ? "REQUIRES_ACTION" : "AUTHORISED",
-              authorisedAmount: share.amountDue,
+              authorisedAmount: card,
               providerRef: isHost ? hostAuth!.providerRef : guestRef || null,
-              providerPayload: { groupParticipantId: participant.id, share: share.amountDue },
+              providerPayload: { groupParticipantId: participant.id, share: share.amountDue, credit: credits.get(participant.id) ?? 0 },
               authorisedAt: new Date(),
             },
           });
@@ -345,8 +425,14 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
 
       holdsAttached = true;
 
-      // Guests who dropped out keep nothing held.
-      await releaseGuestHolds(groupRow.participants.filter((p) => !priced.shares.some((s) => s.participantId === p.id)));
+      // Guests who dropped out keep nothing held, nor do those whose credit
+      // now covers all of a share that shrank.
+      await releaseGuestHolds(
+        groupRow.participants.filter((p) => {
+          const share = priced.shares.find((s) => s.participantId === p.id);
+          return p.id !== host.id && (!share || cardPartOf(p.id, share.amountDue) <= 0);
+        }),
+      );
 
       if (!hostAuth?.requiresAction) {
         await prisma.$transaction([
@@ -359,8 +445,13 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
       return {
         orderId: order.id,
         reference: order.reference,
-        grandTotal: order.grandTotal,
-        shares: priced.shares.map((s) => ({ participantId: s.participantId, amount: s.amountDue })),
+        grandTotal: order.grandTotal - creditTotal,
+        creditApplied: creditTotal,
+        shares: priced.shares.map((s) => ({
+          participantId: s.participantId,
+          amount: s.amountDue,
+          credit: credits.get(s.participantId) ?? 0,
+        })),
         requiresAction: hostAuth?.requiresAction ?? false,
         actionToken: hostAuth?.actionToken ?? null,
       };
@@ -379,6 +470,9 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
             aggregate: "order", aggregateId: orderId, correlationId: correlationId(), actorType: "SYSTEM",
           });
         });
+        // Give spent credit back now rather than when the outbox gets to it;
+        // the unwind is idempotent, so the outbox run then finds nothing to do.
+        await releaseOrderFunds(orderId, 0).catch(() => undefined);
       }
       // Once guests' holds are attached to the order, the order's unwind owns
       // them and will release them; the group cannot reuse them, so it ends.
@@ -386,6 +480,9 @@ export default async function groupOrderRoutes(app: FastifyInstance) {
         where: { id },
         data: holdsAttached ? { status: "CANCELLED" } : { status: "LOCKED", placedOrderId: null },
       });
+      if (error instanceof InsufficientCreditError) {
+        throw badRequest("CREDIT_CHANGED", "Someone's credit changed while placing. Please try again.");
+      }
       throw error;
     }
   });
@@ -515,6 +612,15 @@ async function assertOldEnough(userId: string, participantId: string) {
   }
 }
 
+/** What a customer can spend from their wallet right now. */
+async function spendableCredit(userId: string) {
+  const user = await prisma.user.findUniqueOrThrow({
+    where: { id: userId },
+    select: { grantedBalance: true, purchasedBalance: true },
+  });
+  return Math.max(0, user.grantedBalance) + Math.max(0, user.purchasedBalance);
+}
+
 async function releaseGuestHolds(participants: { paymentRef: string | null }[]) {
   for (const p of participants) {
     const ref = p.paymentRef?.split(":")[1];
@@ -544,6 +650,7 @@ async function view(id: string, userId: string) {
         // shown to their owner and the host only.
         items: p.items.map((i) => ({ productId: i.productId, quantity: i.quantity, optionIds: i.optionIds, note: i.note })),
         amountDue: p.userId === userId || isHost ? p.amountDue : null,
+        creditReserved: p.userId === userId || isHost ? p.creditReserved : null,
       })),
   };
 }

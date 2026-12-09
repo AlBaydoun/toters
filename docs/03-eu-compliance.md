@@ -272,7 +272,8 @@ Commercial rules that sit next to the legal ones:
   users, which is a payment service under the ZAG and would put the whole wallet
   exemption at risk. Each share is a separate authorisation on one order, and
   delivery capture is split across them in proportion. Age checks are per
-  participant, for their own items.
+  participant, for their own items. Wallet credit follows the same rule; see
+  section 17.
 - **Recurring orders** are priced fresh at each run and never charged above the
   ceiling the customer set. Above it, they are asked instead, which mirrors the
   over-capture rule in §10. A reminder goes out a day before each run; that is
@@ -420,3 +421,36 @@ Postgres that:
   unavailable is only possible while the order is being prepared or waits for
   the courier. Afterwards a missing item is a complaint with a refund, never
   a silent change to a payment already taken.
+
+## 17. Credit in group orders, calls between customer and courier
+
+- **Each person's credit pays only for their own share (ZAG).** A guest's
+  credit is reserved when they confirm, so their card hold covers only the
+  rest, and spent from their own wallet when the order is placed. Who paid
+  what is frozen on the order. Every later step is settled person by person:
+  - a cancellation fee is split by share; each person's part comes off their
+    own card first, then their own credit, and the rest of their credit goes
+    back to their own wallet;
+  - at delivery the final total (after any substitutions) is split by share,
+    and credit that a person no longer needs goes back to them;
+  - refunds go back to each person's own card or wallet, split by what each
+    paid.
+  Moving one user's balance into another's wallet would be a payment service,
+  and the wallet's exemption (section 9) depends on never doing that.
+- **Cashback on a group order** goes to the host on their own share only. It
+  is earned on money paid, and the guests' money was not the host's.
+- **Calls go through a platform number, and nobody's number is shared (GDPR
+  Art. 5(1)(c), Art. 25).** A customer's phone number is personal data that
+  the courier does not need, and vice versa. The app gets a one-time code;
+  the call is connected through the platform's number, which is all either
+  side sees. Calls are possible only while a courier is on the order.
+- **Calls are not recorded.** Recording a private conversation without
+  consent is an offence (§201 StGB), and nothing about a delivery needs it.
+  Nothing stored about a call holds a phone number: the code row is deleted
+  after a day, and the numbers are looked up only at the moment of
+  connecting.
+- **Provider.** sipgate GmbH (Düsseldorf) carries the calls and is bound by
+  telecommunications secrecy (§3 TDDDG). It needs a data processing agreement
+  (Art. 28) like every other processor. Its webhook is accepted only with the
+  secret configured in its URL, and, once sipgate's public key is configured,
+  only with a valid signature.

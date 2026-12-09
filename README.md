@@ -57,14 +57,14 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 183 shared + 37 API unit tests
+npm test                           # 183 shared + 43 API unit tests
 npm run typecheck                  # API, customer app, courier app, merchant and admin consoles
 
-# Integration tests against a real PostGIS (51 tests: SQL, money, subscriptions,
+# Integration tests against a real PostGIS (59 tests: SQL, money, subscriptions,
 # referrals, recurring, group and multi-store orders, search, recommendations,
 # cards, delivery instructions, issue reports, receipts, onboarding, staff
 # accounts, push, sign-in codes, points expiry, shop teams, photo storage,
-# one shop declining its part of an order)
+# one shop declining its part of an order, group credit, masked calls)
 export DATABASE_URL=postgresql://liefero:liefero@localhost:5432/liefero?schema=public
 npm run migrate:deploy -w @liefero/api
 NODE_ENV=test JWT_ACCESS_SECRET=dev-access-secret JWT_REFRESH_SECRET=dev-refresh-secret \
@@ -105,6 +105,19 @@ declines is the whole order rejected.
 
 **Customer app** (`apps/mobile`) — discovery, checkout with the full price and
 VAT breakdown, live map tracking, order chat with photos, Butler.
+
+**Calls without sharing numbers** — while a delivery is under way, customer and
+courier can call each other through a platform number at sipgate. The app
+gets a one-time code, the phone dials the platform and sends the code, and the
+call is connected with the platform's number shown on both ends. Codes are
+single-use, last ten minutes and are capped at six per side per order. Calls
+are not recorded, and nothing stored about them holds a phone number.
+
+**Group orders with wallet credit** — anyone in a group basket can put their
+own credit toward their own share, and their card covers the rest. Who paid
+what is frozen on the order, and cancellations, deliveries, substitutions and
+refunds are all settled person by person, so credit only ever goes back to
+whoever spent it.
 
 **Wallet** — customers deposit money by card/SEPA/PayPal and spend it on future
 orders, with a bonus of up to 8% on larger top-ups. Balance is split into
@@ -288,17 +301,27 @@ Closing the smaller gaps surfaced more:
 - **Group-order shares came back in arbitrary order**, because participants
   were loaded without a sort.
 
+Group credit surfaced two more, both about group orders paid by several
+people:
+
+- **Refunds went to the wrong person.** A refund as credit always went to
+  the host's wallet, and a card refund to whichever card came first, even
+  when the money had come from a guest.
+- **The host earned cashback on the guests' money.** Cashback is earned on
+  money paid; the host now earns only on their own share.
+
 ## Not built
 
-- Voice calling — chat covers the need; a bridged-number call path is not built
-- Wallet credit cannot be used on group orders yet. Shares are card-only, so an
-  unwind never has to return several people's credit at once.
-- Live provider accounts. Email (Brevo), SMS (seven.io) and push (Expo) are
+- Live provider accounts. Email (Brevo), SMS (seven.io), push (Expo) and calls
+  (sipgate) are
   written against each provider's documented API but none has been run
   against a live account. Without keys they keep messages in memory, which is
   what the tests check. Push also needs an Expo project id (`eas init`).
   Photo storage is the same: the S3 client is checked against AWS's published
-  signing examples, not yet against a live bucket.
+  signing examples, not yet against a live bucket. The call webhook follows
+  sipgate's Push API as its own SDK builds and parses it; sipgate's public key
+  for checking signatures (`SIPGATE_WEBHOOK_PUBLIC_KEY`) is not copied into
+  the code and has to be configured from their documentation.
 - The legal entity details printed on Liefero's own invoices are placeholders
   (`LEGAL_ENTITY_*`) until the company exists.
 

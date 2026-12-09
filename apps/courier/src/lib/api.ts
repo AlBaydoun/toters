@@ -147,6 +147,12 @@ export const api = {
   removePhoto: () => request<{ removed: boolean }>("/me/courier/photo", { method: "DELETE" }),
 
   chat: (orderId: string) => request<ChatThread>(`/orders/${orderId}/chat`),
+  /** A one-time code to call the other side through the platform's number. */
+  startCall: (orderId: string) =>
+    request<{ dial: string; code: string; dialString: string; expiresAt: string }>(`/orders/${orderId}/call`, {
+      method: "POST",
+      body: "{}",
+    }),
 
   sendMessage: (
     orderId: string,

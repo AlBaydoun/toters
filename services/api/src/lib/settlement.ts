@@ -1,6 +1,7 @@
 import { prisma } from "./prisma.js";
 import { createPsp } from "./psp.js";
 import { restoreSpentCredit } from "./ledger.js";
+import { captured as capturedOf, held as heldOf, owedBy, partiesOf, readGroupShares } from "./parties.js";
 import { apportion, applyBps, cancellationPolicyFor, type OrderStatus } from "@liefero/shared";
 import type { Payment } from "@prisma/client";
 
@@ -128,6 +129,7 @@ export async function releaseOrderFunds(orderId: string, charge: number): Promis
     where: { id: orderId },
     include: { payments: true },
   });
+  if (readGroupShares(order.groupShares)) return releaseGroupFunds(order, charge);
 
   const owed = Math.max(0, charge);
   // On a retry the card leg may already be done; what it took still counts.
@@ -156,4 +158,94 @@ export async function releaseOrderFunds(orderId: string, charge: number): Promis
   });
 
   return { capturedFromCard, retainedFromCredit, creditRestored, uncollected, cardHoldReleased: card.released };
+}
+
+type OrderWithPayments = Awaited<ReturnType<typeof loadOrder>>;
+const loadOrder = (id: string) => prisma.order.findUniqueOrThrow({ where: { id }, include: { payments: true } });
+
+/**
+ * The unwind of a group order, person by person.
+ *
+ * Whatever is owed (a cancellation fee) is split by share, so nobody pays for
+ * someone else's food. Each person's part comes off their own card first, then
+ * their own credit, exactly as on a normal order; the rest of their credit goes
+ * back to their own wallet. Safe to repeat for the same reasons as the normal
+ * unwind: each person's card leg counts what it already took, and each credit
+ * restore is capped by a total for that person and that order.
+ */
+async function releaseGroupFunds(order: OrderWithPayments, charge: number): Promise<Unwind> {
+  const parties = partiesOf(order);
+  const owed = owedBy(parties, charge);
+  const total: Unwind = { capturedFromCard: 0, retainedFromCredit: 0, creditRestored: 0, uncollected: 0, cardHoldReleased: false };
+
+  for (const [i, party] of parties.entries()) {
+    const owedHere = owed[i]!;
+    const already = capturedOf(party.payments);
+    const fromCardNow = Math.min(Math.max(0, owedHere - already), heldOf(party.payments));
+    const card = await captureAcross(party.payments, fromCardNow, "unwind");
+    const fromCard = already + card.captured;
+    const retained = Math.min(Math.max(0, owedHere - fromCard), party.credit);
+
+    const restored = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id} FOR UPDATE`;
+      return restoreSpentCredit(tx, party.userId, order.id, party.credit - retained);
+    });
+
+    total.capturedFromCard += fromCard;
+    total.retainedFromCredit += retained;
+    total.creditRestored += restored;
+    total.uncollected += owedHere - fromCard - retained;
+    total.cardHoldReleased ||= card.released;
+  }
+  return total;
+}
+
+/**
+ * Take payment for a delivered order.
+ *
+ * A normal order captures its total across its holds; its credit was settled
+ * at checkout and on every re-price. A group order is settled per person: the
+ * final total (after any substitutions) is split by share, each person's own
+ * credit covers their part first, as it did at checkout, their card the rest,
+ * and credit they no longer need goes back to their own wallet.
+ *
+ * If any one person's card part exceeds their hold, nothing is taken: that
+ * needs a new authorisation, and under PSD2 a fresh SCA.
+ */
+export async function captureForDelivery(order: OrderWithPayments) {
+  if (!readGroupShares(order.groupShares)) {
+    if (!order.payments.some((p) => p.status === "AUTHORISED")) {
+      return { attempted: false, captured: 0, requiresNewAuthorisation: false };
+    }
+    const capture = await captureAcross(order.payments, order.grandTotal, "delivery");
+    return { attempted: true, captured: capture.captured, requiresNewAuthorisation: capture.requiresNewAuthorisation };
+  }
+
+  const parties = partiesOf(order);
+  // What the order costs now, before credit. The tip, if any, is the host's.
+  const goods = order.grandTotal + order.creditApplied - order.tipAmount;
+  const owed = owedBy(parties, goods);
+  const hostIndex = Math.max(0, parties.findIndex((p) => p.userId === order.userId));
+  owed[hostIndex]! += order.tipAmount;
+
+  const plan = parties.map((party, i) => {
+    const fromCredit = Math.min(party.credit, owed[i]!);
+    const alreadyCaptured = capturedOf(party.payments);
+    const fromCard = Math.max(0, owed[i]! - fromCredit - alreadyCaptured);
+    return { party, fromCredit, fromCard };
+  });
+  if (plan.some((p) => p.fromCard > heldOf(p.party.payments))) {
+    return { attempted: true, captured: 0, requiresNewAuthorisation: true };
+  }
+
+  let capturedTotal = 0;
+  for (const { party, fromCredit, fromCard } of plan) {
+    const capture = await captureAcross(party.payments, fromCard, "delivery");
+    capturedTotal += capture.captured;
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id} FOR UPDATE`;
+      await restoreSpentCredit(tx, party.userId, order.id, party.credit - fromCredit);
+    });
+  }
+  return { attempted: true, captured: capturedTotal, requiresNewAuthorisation: false };
 }

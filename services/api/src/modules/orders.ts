@@ -19,7 +19,7 @@ import { emit } from "../lib/outbox.js";
 import { correlationId } from "../lib/observability.js";
 import { fetchRoute, straightLine } from "../lib/routing.js";
 import { mediaStorage } from "../lib/storage.js";
-import { releaseOrderFunds, cancellationChargeFor, captureAcross } from "../lib/settlement.js";
+import { releaseOrderFunds, cancellationChargeFor, captureForDelivery } from "../lib/settlement.js";
 
 export default async function orderRoutes(app: FastifyInstance) {
   app.get("/orders", { preHandler: app.requireAuth }, async (request) => {
@@ -559,8 +559,8 @@ async function settleDelivery(orderId: string, actorId: string | null) {
   // capturing less is fine; capturing more needs a fresh mandate under PSD2.
   // The PSP is told first. This used to mark payments CAPTURED in the database
   // without telling the PSP, so the hold expired and the order went unpaid.
-  if (order.payments.some((p) => p.status === "AUTHORISED")) {
-    const capture = await captureAcross(order.payments, order.grandTotal, "delivery");
+  const capture = await captureForDelivery(order);
+  if (capture.attempted) {
     result.requiresNewAuthorisation = capture.requiresNewAuthorisation;
     result.captured = !capture.requiresNewAuthorisation;
     result.capturedAmount = capture.captured;

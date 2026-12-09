@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { View, Text, Pressable, StyleSheet, Alert, ScrollView, ActivityIndicator } from "react-native";
 import { api, ApiError, type CourierJob } from "../lib/api";
 import type { ScreenProps } from "../lib/navigation";
+import { startMaskedCall } from "../lib/call";
 
 const theme = {
   bg: "#14201B", surface: "#1D2C26", text: "#F4F7F5",
@@ -126,6 +127,10 @@ export function DeliveryScreen({ route, navigation }: ScreenProps<"Delivery">) {
 
       <Pressable style={styles.chatButton} onPress={() => navigation.navigate("Chat", { orderId })}>
         <Text style={styles.chatText}>Mit dem Kunden chatten</Text>
+      </Pressable>
+      {/* Through the platform's number: neither side sees the other's. */}
+      <Pressable style={[styles.chatButton, { marginTop: 8 }]} onPress={() => void startMaskedCall(orderId)}>
+        <Text style={styles.chatText}>Kund:in anrufen</Text>
       </Pressable>
 
       {job.status === "OUT_FOR_DELIVERY" ? (

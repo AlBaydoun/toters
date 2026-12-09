@@ -37,6 +37,19 @@ const schema = z.object({
   PUSH_PROVIDER: z.enum(["expo", "memory"]).optional(),
   /** Optional: Expo's enhanced push security, when enabled on the Expo account. */
   EXPO_ACCESS_TOKEN: z.string().optional(),
+  /**
+   * Masked customer–courier calls through sipgate. The platform number shown
+   * to both sides (E.164), the secret in the webhook URL configured at sipgate
+   * (…/v1/telephony/sipgate/<secret>), and optionally sipgate's public key to
+   * check each webhook's signature, and a recorded prompt (8 kHz mono WAV).
+   * Without a number, calling is switched off.
+   */
+  CALL_BRIDGE_NUMBER: z.string().regex(/^\+[1-9]\d{6,14}$/).optional(),
+  TELEPHONY_WEBHOOK_SECRET: z.string().min(24).optional(),
+  SIPGATE_WEBHOOK_PUBLIC_KEY: z.string().optional(),
+  CALL_PROMPT_URL: z.string().url().optional(),
+  /** The API's public address, for URLs handed to providers. */
+  PUBLIC_API_URL: z.string().default("https://api.liefero.de"),
   SUPPORT_EMAIL: z.string().default("hilfe@liefero.de"),
   /** The platform's own invoicing identity (§14 UStG). Placeholders until the company exists. */
   LEGAL_ENTITY_NAME: z.string().default("Liefero GmbH (Platzhalter)"),

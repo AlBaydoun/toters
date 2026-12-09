@@ -4,6 +4,8 @@ import { prisma } from "../lib/prisma.js";
 import { badRequest, notFound } from "../lib/errors.js";
 import { grantCredit, debitCredit } from "../lib/ledger.js";
 import { liveSubscription } from "../lib/subscription-state.js";
+import { readGroupShares } from "../lib/parties.js";
+import type { Prisma } from "@prisma/client";
 import {
   subscription as subs,
   calculateCashback, clawbackAmount, cashbackExpiryFrom, displayRateBps,
@@ -159,8 +161,16 @@ export async function awardCashback(orderId: string) {
   const boost: CashbackCampaign[] = boostBps > 0
     ? [{ id: "plus-boost", label: "Liefero Plus", bonusBps: boostBps, merchantId: null, fundedBy: "PLATFORM" }]
     : [];
-  const result = calculateCashback({ ...input, campaigns: [...campaigns, ...boost] });
-  const withoutBoost = boostBps > 0 ? calculateCashback({ ...input, campaigns }).amount : result.amount;
+  const full = calculateCashback({ ...input, campaigns: [...campaigns, ...boost] });
+  const fullWithoutBoost = boostBps > 0 ? calculateCashback({ ...input, campaigns }).amount : full.amount;
+
+  // A group order is paid by several people, and cashback is earned on money
+  // paid. The order's owner earns only on what they paid themselves; guests'
+  // money earning cashback in the host's wallet would be a transfer between
+  // users by another name.
+  const ownPart = ownPaidFraction(order);
+  const result = { ...full, amount: Math.floor(full.amount * ownPart), eligibleBase: Math.floor(full.eligibleBase * ownPart) };
+  const withoutBoost = Math.floor(fullWithoutBoost * ownPart);
   const boostAmount = Math.max(0, result.amount - withoutBoost);
 
   if (result.amount <= 0) return null;
@@ -230,6 +240,16 @@ export async function clawbackCashback(orderId: string, refundedGoods: number) {
   });
 
   return { reversed: reverse };
+}
+
+/** The share of the money actually paid (not credit) that the order's owner paid. */
+function ownPaidFraction(order: { userId: string; groupShares: Prisma.JsonValue | null }) {
+  const shares = readGroupShares(order.groupShares);
+  if (!shares) return 1;
+  const paid = (s: { share: number; credit: number }) => Math.max(0, s.share - s.credit);
+  const total = shares.reduce((sum, s) => sum + paid(s), 0);
+  if (total <= 0) return 0;
+  return shares.filter((s) => s.userId === order.userId).reduce((sum, s) => sum + paid(s), 0) / total;
 }
 
 async function tierFor(userId: string): Promise<LoyaltyTier> {

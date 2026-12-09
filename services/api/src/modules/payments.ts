@@ -3,11 +3,13 @@ import { z } from "zod";
 import { prisma } from "../lib/prisma.js";
 import { AppError, badRequest, conflict, notFound } from "../lib/errors.js";
 import { createPsp, OverCaptureError, type PspRail } from "../lib/psp.js";
-import { applyBps, cancellationPolicyFor, dropoffProblemMessage, type OrderStatus } from "@liefero/shared";
+import { apportion, applyBps, cancellationPolicyFor, dropoffProblemMessage, type OrderStatus } from "@liefero/shared";
 import { clawbackCashback } from "./cashback.js";
 import { grantCredit } from "../lib/ledger.js";
 import { releaseOrderFunds, cancellationChargeFor, planUnwind } from "../lib/settlement.js";
 import { idempotent } from "../lib/idempotency.js";
+import { partiesOf, readGroupShares } from "../lib/parties.js";
+import type { Prisma } from "@prisma/client";
 
 const psp = createPsp();
 
@@ -486,6 +488,10 @@ export async function refundOrder(input: {
         include: { payments: true, creditEntries: true },
       });
       if (!order) throw notFound("Order");
+      if (readGroupShares(order.groupShares)) {
+        await refundGroupOrder(tx, order, amount, reason, asCredit);
+        return;
+      }
 
       const payment = order.payments.find((p) => p.status === "CAPTURED" || p.status === "PARTIALLY_REFUNDED");
       const cardCaptured = order.payments.reduce((sum, p) => sum + p.capturedAmount, 0);
@@ -547,6 +553,79 @@ export async function refundOrder(input: {
   const clawback = await clawbackCashback(orderId, amount);
 
   return { refunded: amount, asCredit, cashbackReversed: clawback?.reversed ?? 0 };
+}
+
+/**
+ * A refund on a group order, person by person. It is split by what each person
+ * still has to be refunded, and each part goes back to that person: to their
+ * own card, or as credit to their own wallet. Refunding a guest's money into
+ * the host's wallet would move value between users, which the platform must
+ * not do (ZAG), and was what happened before shares were recorded.
+ */
+async function refundGroupOrder(
+  tx: Prisma.TransactionClient,
+  order: Prisma.OrderGetPayload<{ include: { payments: true; creditEntries: true } }>,
+  amount: number,
+  reason: "REFUND_GROCERY_ISSUE" | "GOODWILL",
+  asCredit: boolean,
+) {
+  const parties = partiesOf(order).map((party) => {
+    const mine = order.creditEntries.filter((e) => e.userId === party.userId);
+    const net = (r: string, bucket?: string) =>
+      mine.filter((e) => e.reason === r && (bucket == null || e.bucket === bucket)).reduce((sum, e) => sum + e.amount, 0);
+    const spentPurchased = Math.max(0, -net("SPEND", "PURCHASED") - net("REFUND_CANCELLATION", "PURCHASED"));
+    const spentGranted = Math.max(0, -net("SPEND", "GRANTED") - net("REFUND_CANCELLATION", "GRANTED"));
+    const creditRefundedPurchased = net("REFUND_GROCERY_ISSUE", "PURCHASED") + net("GOODWILL", "PURCHASED");
+    const creditRefunded = creditRefundedPurchased + net("REFUND_GROCERY_ISSUE", "GRANTED") + net("GOODWILL", "GRANTED");
+    const cardCaptured = party.payments.reduce((sum, p) => sum + p.capturedAmount, 0);
+    const cardRefunded = party.payments.reduce((sum, p) => sum + p.refundedAmount, 0);
+    const refundable = Math.max(0, cardCaptured + spentPurchased + spentGranted - cardRefunded - creditRefunded);
+    return {
+      party,
+      refundable,
+      cardRefundable: Math.min(refundable, cardCaptured - cardRefunded),
+      ownMoneyLeft: Math.max(0, cardCaptured - cardRefunded + spentPurchased - creditRefundedPurchased),
+    };
+  });
+
+  const refundable = parties.reduce((sum, p) => sum + p.refundable, 0);
+  if (amount > refundable) {
+    throw badRequest("REFUND_EXCEEDS_PAID", "Cannot refund more than was paid for this order.", { refundable });
+  }
+
+  if (asCredit) {
+    const parts = apportion(amount, parties.map((p) => p.refundable));
+    for (const [i, p] of parties.entries()) {
+      const part = parts[i]!;
+      if (part <= 0) continue;
+      const toPurchased = reason === "GOODWILL" ? 0 : Math.min(part, p.ownMoneyLeft);
+      await grantCredit(tx, { userId: p.party.userId, orderId: order.id, amount: toPurchased, reason, bucket: "PURCHASED" });
+      await grantCredit(tx, { userId: p.party.userId, orderId: order.id, amount: part - toPurchased, reason, bucket: "GRANTED" });
+    }
+    return;
+  }
+
+  const cardRefundable = parties.reduce((sum, p) => sum + p.cardRefundable, 0);
+  if (amount > cardRefundable) {
+    throw badRequest("REFUND_EXCEEDS_CAPTURE", "Cannot refund more than was captured to the cards.", { refundable: cardRefundable });
+  }
+  const parts = apportion(amount, parties.map((p) => p.cardRefundable));
+  for (const [i, p] of parties.entries()) {
+    let left = parts[i]!;
+    for (const payment of p.party.payments) {
+      if (left <= 0) break;
+      const room = payment.capturedAmount - payment.refundedAmount;
+      if (!payment.providerRef || room <= 0) continue;
+      const take = Math.min(room, left);
+      await psp.refund(payment.providerRef, take, reason);
+      const total = payment.refundedAmount + take;
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { refundedAmount: total, status: total >= payment.capturedAmount ? "REFUNDED" : "PARTIALLY_REFUNDED" },
+      });
+      left -= take;
+    }
+  }
 }
 
 async function advanceToMerchant(orderId: string, from: OrderStatus) {

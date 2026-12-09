@@ -211,6 +211,12 @@ export const api = {
     ),
 
   chat: (orderId: string) => request<ChatThread>(`/orders/${orderId}/chat`),
+  /** A one-time code to call the other side through the platform's number. */
+  startCall: (orderId: string) =>
+    request<{ dial: string; code: string; dialString: string; expiresAt: string }>(`/orders/${orderId}/call`, {
+      method: "POST",
+      body: "{}",
+    }),
 
   sendMessage: (
     orderId: string,
@@ -313,16 +319,19 @@ export const api = {
   lockGroup: (id: string, unpaidPolicy: "DROP_ITEMS" | "HOST_COVERS") =>
     request<GroupOrder>(`/group-orders/${id}/lock`, { method: "POST", body: JSON.stringify({ unpaidPolicy }) }),
   unlockGroup: (id: string) => request<GroupOrder>(`/group-orders/${id}/unlock`, { method: "POST", body: "{}" }),
-  confirmGroupShare: (id: string, actionCompleted = false) =>
+  confirmGroupShare: (id: string, actionCompleted = false, useCredit = false) =>
     request<GroupOrder & { requiresAction?: boolean; actionToken?: string | null }>(`/group-orders/${id}/confirm`, {
       method: "POST",
-      body: JSON.stringify({ actionCompleted }),
+      body: JSON.stringify({ actionCompleted, useCredit }),
     }),
-  placeGroup: (id: string) =>
-    request<{ orderId: string; grandTotal: number; shares: { participantId: string; amount: number }[]; requiresAction: boolean }>(
-      `/group-orders/${id}/place`,
-      { method: "POST", body: "{}" },
-    ),
+  placeGroup: (id: string, useCredit = false) =>
+    request<{
+      orderId: string;
+      grandTotal: number;
+      creditApplied: number;
+      shares: { participantId: string; amount: number; credit: number }[];
+      requiresAction: boolean;
+    }>(`/group-orders/${id}/place`, { method: "POST", body: JSON.stringify({ useCredit }) }),
   leaveGroup: (id: string) => request<{ left: true }>(`/group-orders/${id}/me`, { method: "DELETE" }),
 
   createButler: (body: { addressId: string; request: string; budget: number }) =>
@@ -587,6 +596,8 @@ export interface GroupOrder {
     status: "JOINED" | "CONFIRMED" | "REQUIRES_ACTION" | "LEFT";
     items: { productId: string; quantity: number; optionIds: string[]; note: string | null }[];
     amountDue: number | null;
+    /** Wallet credit set aside for this share; shown to its owner and the host. */
+    creditReserved: number | null;
   }[];
 }
 

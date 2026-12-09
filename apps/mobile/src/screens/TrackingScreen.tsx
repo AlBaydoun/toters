@@ -6,6 +6,7 @@ import { type CancelResult, api, type Tracking } from "../lib/api";
 import { DeliveryMap } from "../components/DeliveryMap";
 import { registerForPush } from "../lib/push";
 import { CourierBadge } from "../components/CourierBadge";
+import { startMaskedCall } from "../lib/call";
 import type { ScreenProps } from "../lib/navigation";
 
 const STEPS = ["AWAITING_MERCHANT", "PREPARING", "AWAITING_COURIER", "OUT_FOR_DELIVERY", "DELIVERED"];
@@ -92,15 +93,20 @@ export function TrackingScreen({ route, navigation }: ScreenProps<"Tracking">) {
             ratingCount={tracking.courier.ratingCount}
             vehicle={tracking.courier.vehicle}
           />
-          {/* Chat rather than a phone call: neither side ever learns the
-              other's number, and a courier on a bike can answer a tap but not
-              a call. */}
+          {/* Chat first: a courier on a bike can answer a tap but not always a
+              call. A call goes through the platform's number, so neither side
+              ever learns the other's. */}
           <Pressable
             style={styles.callButton}
             onPress={() => navigation.navigate("Chat", { orderId })}
           >
             <Text style={styles.callButtonText}>Mit dem Kurier chatten</Text>
           </Pressable>
+          {tracking.status === "OUT_FOR_DELIVERY" || tracking.status === "AWAITING_COURIER" ? (
+            <Pressable style={styles.secondaryCall} onPress={() => void startMaskedCall(orderId)}>
+              <Text style={styles.secondaryCallText}>Kurier anrufen</Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
@@ -192,6 +198,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   callButtonText: { color: "#FFFFFF", fontWeight: "600" },
+  secondaryCall: { marginTop: 8, paddingVertical: 12, alignItems: "center" },
+  secondaryCallText: { color: theme.colors.text, fontSize: 15, fontWeight: "600", textDecorationLine: "underline" },
   ageNotice: {
     marginTop: theme.spacing(2),
     padding: theme.spacing(1.5),
