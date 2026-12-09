@@ -57,10 +57,10 @@ npm test -w @liefero/shared
 npm ci
 npm run generate -w @liefero/api   # Prisma client — the API's types come from it
 npm run build -w @liefero/shared   # consumers use its declarations, not its source
-npm test                           # 183 shared + 43 API unit tests
+npm test                           # 183 shared + 44 API unit tests
 npm run typecheck                  # API, customer app, courier app, merchant and admin consoles
 
-# Integration tests against a real PostGIS (59 tests: SQL, money, subscriptions,
+# Integration tests against a real PostGIS (60 tests: SQL, money, subscriptions,
 # referrals, recurring, group and multi-store orders, search, recommendations,
 # cards, delivery instructions, issue reports, receipts, onboarding, staff
 # accounts, push, sign-in codes, points expiry, shop teams, photo storage,
@@ -308,7 +308,15 @@ people:
   the host's wallet, and a card refund to whichever card came first, even
   when the money had come from a guest.
 - **The host earned cashback on the guests' money.** Cashback is earned on
-  money paid; the host now earns only on their own share.
+  money paid; the host now earns only on their own share, and a refund takes
+  back only the cashback on the host's own part of it.
+
+Reviewing that work found one more:
+
+- **A shop could listen in on the customer–courier chat.** The chat's web
+  routes admitted only customer, courier and staff, but the live socket
+  admitted anyone allowed to act on the order, the shop included, so doorstep
+  photos and shared locations reached the shop's staff as they were sent.
 
 ## Not built
 
@@ -319,9 +327,8 @@ people:
   what the tests check. Push also needs an Expo project id (`eas init`).
   Photo storage is the same: the S3 client is checked against AWS's published
   signing examples, not yet against a live bucket. The call webhook follows
-  sipgate's Push API as its own SDK builds and parses it; sipgate's public key
-  for checking signatures (`SIPGATE_WEBHOOK_PUBLIC_KEY`) is not copied into
-  the code and has to be configured from their documentation.
+  sipgate's Push API as its own SDK builds and parses it, and checks every
+  request against the signing key published in that SDK.
 - The legal entity details printed on Liefero's own invoices are placeholders
   (`LEGAL_ENTITY_*`) until the company exists.
 

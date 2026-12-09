@@ -7,7 +7,7 @@ import { AppError, badRequest, conflict } from "../lib/errors.js";
 import { assertOrderActor } from "../plugins/auth.js";
 import {
   CODE_TTL_MS, MAX_CODES_PER_ORDER_SIDE, dialString, dialXml, emptyXml, gatherXml, hangupXml,
-  newCallCode, parseEvent, secretMatches, signatureValid,
+  newCallCode, parseEvent, secretMatches, signatureValid, SIPGATE_PUBLIC_KEY,
 } from "../lib/telephony.js";
 
 /**
@@ -70,8 +70,8 @@ export default async function callRoutes(app: FastifyInstance) {
 
   /**
    * sipgate's webhook. One URL for every event of a call; the secret in the
-   * path is what sipgate was configured with, and if sipgate's public key is
-   * configured each request's signature is checked as well.
+   * path is what sipgate was configured with, and each request must carry
+   * sipgate's signature.
    */
   await app.register(async (hook) => {
     // Form-encoded bodies, kept raw: the signature covers the exact bytes.
@@ -87,9 +87,12 @@ export default async function callRoutes(app: FastifyInstance) {
         return reply.code(404).send(hangupXml());
       }
       const raw = typeof request.body === "string" ? request.body : "";
-      if (env.SIPGATE_WEBHOOK_PUBLIC_KEY) {
+      // Every webhook must be signed by sipgate. Skipping that is for local
+      // testing only, and never honoured in production.
+      if (!env.SIPGATE_SKIP_SIGNATURE || env.NODE_ENV === "production") {
         const signature = request.headers["x-sipgate-signature"];
-        if (!signatureValid(raw, typeof signature === "string" ? signature : undefined, env.SIPGATE_WEBHOOK_PUBLIC_KEY)) {
+        const key = env.SIPGATE_WEBHOOK_PUBLIC_KEY ?? SIPGATE_PUBLIC_KEY;
+        if (!signatureValid(raw, typeof signature === "string" ? signature : undefined, key)) {
           return reply.code(401).send(hangupXml());
         }
       }

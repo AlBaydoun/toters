@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync } from "node:crypto";
+import { createPublicKey, createSign, generateKeyPairSync } from "node:crypto";
 import {
-  dialString, dialXml, gatherXml, newCallCode, parseEvent, secretMatches, signatureValid, CODE_DIGITS,
+  dialString, dialXml, gatherXml, newCallCode, parseEvent, secretMatches, signatureValid, CODE_DIGITS, SIPGATE_PUBLIC_KEY,
 } from "./telephony.js";
 
 test("codes are fixed-length digits, leading zeros kept", () => {
@@ -45,4 +45,10 @@ test("signatures: only the body the provider signed, with the provider's key", (
   assert.equal(signatureValid(body, "not-base64-at-all", pem), false);
   const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" }).toString();
   assert.equal(signatureValid(body, signature, other), false);
+});
+
+test("sipgate's published key is a usable RSA key", () => {
+  const key = createPublicKey(SIPGATE_PUBLIC_KEY);
+  assert.equal(key.asymmetricKeyType, "rsa");
+  assert.equal(key.asymmetricKeyDetails?.modulusLength, 4096);
 });

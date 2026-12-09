@@ -452,5 +452,9 @@ Postgres that:
 - **Provider.** sipgate GmbH (Düsseldorf) carries the calls and is bound by
   telecommunications secrecy (§3 TDDDG). It needs a data processing agreement
   (Art. 28) like every other processor. Its webhook is accepted only with the
-  secret configured in its URL, and, once sipgate's public key is configured,
-  only with a valid signature.
+  secret configured in its URL and a valid sipgate signature, checked against
+  the key sipgate publishes.
+- **The chat stays between customer and courier.** The live chat connection
+  admits the same people as the chat itself (customer, courier, staff), not
+  everyone who can act on the order: the shop has no need to see doorstep
+  photos or a courier's shared location.

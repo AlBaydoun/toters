@@ -152,8 +152,14 @@ test("group credit: a cheaper final total returns unused credit to whoever spent
   const before = { host: await credit(host), ada: await credit(ada), ben: await credit(ben) };
   const refund = await refundOrder({ orderId: order.id, amount: 300, reason: "REFUND_GROCERY_ISSUE", asCredit: true });
   const gained = { host: (await credit(host)) - before.host, ada: (await credit(ada)) - before.ada, ben: (await credit(ben)) - before.ben };
-  // The host's cashback on the refunded goods is taken back from the host.
+  // The host's cashback on the refunded goods is taken back from the host, and
+  // only for the host's own part of the refund.
   assert.equal(gained.host + gained.ada + gained.ben, 300 - refund.cashbackReversed);
+  if (row) {
+    const hostPart = gained.host + refund.cashbackReversed;
+    assert.ok(refund.cashbackReversed <= Math.ceil((row.amount * hostPart) / row.eligibleBase),
+      `reversed ${refund.cashbackReversed} for a host part of ${hostPart}`);
+  }
   assert.ok(gained.ada > 0 && gained.ben > 0 && gained.host > 0, JSON.stringify(gained));
 
   // And to the cards that paid, never beyond what each card was charged.

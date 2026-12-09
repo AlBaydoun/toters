@@ -47,6 +47,8 @@ const schema = z.object({
   CALL_BRIDGE_NUMBER: z.string().regex(/^\+[1-9]\d{6,14}$/).optional(),
   TELEPHONY_WEBHOOK_SECRET: z.string().min(24).optional(),
   SIPGATE_WEBHOOK_PUBLIC_KEY: z.string().optional(),
+  /** Accept unsigned webhooks: local testing against a fake only. Ignored in production. */
+  SIPGATE_SKIP_SIGNATURE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   CALL_PROMPT_URL: z.string().url().optional(),
   /** The API's public address, for URLs handed to providers. */
   PUBLIC_API_URL: z.string().default("https://api.liefero.de"),

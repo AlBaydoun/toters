@@ -480,6 +480,10 @@ export async function refundOrder(input: {
 }) {
   const { orderId, amount, reason, asCredit } = input;
 
+  // What the order owner got back. On a group order that is only their part;
+  // their cashback was earned on their own share, so only their part of the
+  // refund reverses it.
+  let ownerRefund = amount;
   await prisma.$transaction(
     async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
@@ -489,7 +493,7 @@ export async function refundOrder(input: {
       });
       if (!order) throw notFound("Order");
       if (readGroupShares(order.groupShares)) {
-        await refundGroupOrder(tx, order, amount, reason, asCredit);
+        ownerRefund = await refundGroupOrder(tx, order, amount, reason, asCredit);
         return;
       }
 
@@ -550,7 +554,7 @@ export async function refundOrder(input: {
   // Reverse the cashback that was paid on the refunded goods. Without this,
   // order-and-refund is a way to mint credit. Not swallowed: a refund that
   // leaves its cashback in place is the leak this exists to close.
-  const clawback = await clawbackCashback(orderId, amount);
+  const clawback = await clawbackCashback(orderId, ownerRefund);
 
   return { refunded: amount, asCredit, cashbackReversed: clawback?.reversed ?? 0 };
 }
@@ -568,7 +572,7 @@ async function refundGroupOrder(
   amount: number,
   reason: "REFUND_GROCERY_ISSUE" | "GOODWILL",
   asCredit: boolean,
-) {
+): Promise<number> {
   const parties = partiesOf(order).map((party) => {
     const mine = order.creditEntries.filter((e) => e.userId === party.userId);
     const net = (r: string, bucket?: string) =>
@@ -593,6 +597,9 @@ async function refundGroupOrder(
     throw badRequest("REFUND_EXCEEDS_PAID", "Cannot refund more than was paid for this order.", { refundable });
   }
 
+  const ownerPart = (parts: number[]) =>
+    parties.reduce((sum, p, i) => sum + (p.party.userId === order.userId ? parts[i]! : 0), 0);
+
   if (asCredit) {
     const parts = apportion(amount, parties.map((p) => p.refundable));
     for (const [i, p] of parties.entries()) {
@@ -602,7 +609,7 @@ async function refundGroupOrder(
       await grantCredit(tx, { userId: p.party.userId, orderId: order.id, amount: toPurchased, reason, bucket: "PURCHASED" });
       await grantCredit(tx, { userId: p.party.userId, orderId: order.id, amount: part - toPurchased, reason, bucket: "GRANTED" });
     }
-    return;
+    return ownerPart(parts);
   }
 
   const cardRefundable = parties.reduce((sum, p) => sum + p.cardRefundable, 0);
@@ -626,6 +633,7 @@ async function refundGroupOrder(
       left -= take;
     }
   }
+  return ownerPart(parts);
 }
 
 async function advanceToMerchant(orderId: string, from: OrderStatus) {

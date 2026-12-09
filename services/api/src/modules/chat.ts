@@ -71,8 +71,11 @@ function broadcast(conversationId: string, payload: unknown) {
   }
 }
 
+/** Who takes part in an order's chat. One list for the HTTP routes and the socket. */
+const CHAT_ACTORS = ["CUSTOMER", "COURIER", "ADMIN"] as const;
+
 export default async function chatRoutes(app: FastifyInstance) {
-  const guard = { preHandler: app.requireActor("CUSTOMER", "COURIER", "ADMIN") };
+  const guard = { preHandler: app.requireActor(...CHAT_ACTORS) };
 
   /** Open or fetch the thread for an order. */
   app.get("/orders/:orderId/chat", guard, async (request) => {
@@ -238,9 +241,13 @@ export default async function chatRoutes(app: FastifyInstance) {
   app.get("/orders/:orderId/chat/live", { websocket: true }, async (socket, request) => {
     const { orderId } = z.object({ orderId: z.string() }).parse(request.params);
 
-    // Sockets carry no preHandler, so authenticate explicitly before joining.
+    // Sockets carry no preHandler, so authenticate explicitly before joining,
+    // with the same parties as the HTTP routes. The order's shop is an order
+    // actor too, but the chat is between customer and courier: without this,
+    // shop staff could listen in on doorstep photos and shared locations.
     try {
       await app.requireAuth(request);
+      if (!(CHAT_ACTORS as readonly string[]).includes(request.actorType ?? "")) throw new Error("not a chat party");
       await assertOrderActor(request, orderId);
     } catch {
       socket.close(4401, "unauthorised");
